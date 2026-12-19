@@ -137,6 +137,29 @@ else
   bad "--preserve-history dropped old entries"
 fi
 
+# --- regression guard: the live scan must not block on key input -----------
+# On macOS bash 3.2, `read -n1` ignores the tty's VMIN/VTIME, so a non-blocking
+# read built only from `stty min 0` blocks until a keypress and freezes the
+# live scan at "0 networks". poll_key must therefore use read's own -t timeout.
+pk="$(awk '/^poll_key\(\) \{/,/^\}/' "$WIFI")"
+if printf '%s' "$pk" | grep -Eq 'read[^|]*-t ' ; then
+  ok "poll_key uses a read timeout (no blocking live scan)"
+else
+  bad "poll_key has no read timeout -- the live scan will hang on bash 3.2"
+fi
+
+# The platform's bash must actually honour a whole-second read timeout, which
+# is the primitive the fix relies on. Verified over a pty when python3 exists.
+if command -v python3 >/dev/null 2>&1; then
+  if python3 "$here/read_timeout_probe.py" "$BASH_BIN"; then
+    ok "read -rsn1 -t 1 times out without input (primitive works here)"
+  else
+    bad "read -rsn1 -t 1 did not time out -- poll_key would block"
+  fi
+else
+  note "read-timeout pty probe skipped (python3 not found)"
+fi
+
 echo
 echo "-------------------------"
 printf 'passed %d, failed %d\n' "$pass" "$fail"

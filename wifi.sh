@@ -626,9 +626,10 @@ _decode() {  # $1 first byte; may read more for escape sequences
   local k="$1" rest=""
   case "$k" in
     $'\e')
-      stty min 0 time 2 2>/dev/null || true
-      IFS= read -rsn2 rest 2>/dev/null
-      stty min 1 time 0 2>/dev/null || true
+      # Same reason as poll_key: read's own timeout, not VMIN/VTIME. An arrow
+      # key's remaining bytes are already buffered so this returns at once; a
+      # lone Esc falls through after the 1s timeout instead of hanging.
+      IFS= read -rsn2 -t 1 rest 2>/dev/null
       case "$rest" in
         '[A'|'OA') KEY=UP ;; '[B'|'OB') KEY=DOWN ;;
         '[C'|'OC') KEY=RIGHT ;; '[D'|'OD') KEY=LEFT ;;
@@ -663,14 +664,18 @@ next_key() {  # blocking; sets KEY
   _decode "$k"
 }
 
-poll_key() {  # non-blocking; sets KEY ("" if none). Returns 0 if a key was read.
+poll_key() {  # wait up to ~1s for a key; sets KEY (""=none). rc 0 if a key read.
   KEY=""
   [ "$TESTING" = 1 ] && return 1
   local k
-  stty min 0 time 0 2>/dev/null || true
-  IFS= read -rsn1 k 2>/dev/null
-  stty min 1 time 0 2>/dev/null || true
-  if [ -n "$k" ]; then _decode "$k"; return 0; fi
+  # bash's `read -n` does not honour the tty's VMIN/VTIME, so the old
+  # `stty min 0 time 0` non-blocking trick blocked until a keypress (notably on
+  # macOS bash 3.2), which froze the live scan at "0 networks". Use read's own
+  # timeout instead; bash 3.2 allows only whole seconds, which doubles as the
+  # ~1 Hz refresh interval for the scan list.
+  if IFS= read -rsn1 -t 1 k 2>/dev/null && [ -n "$k" ]; then
+    _decode "$k"; return 0
+  fi
   return 1
 }
 
@@ -706,7 +711,6 @@ phase_scan() {
         *) kill "$SCAN_PID" 2>/dev/null; wait "$SCAN_PID" 2>/dev/null; break ;;
       esac
     fi
-    sleep 0.3
   done
   wait "$SCAN_PID" 2>/dev/null
   load_scan "$SCANFILE"
