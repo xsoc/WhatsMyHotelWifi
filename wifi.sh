@@ -13,8 +13,17 @@ IFACE=""
 WANT_UI=auto          # auto | yes | no
 UI_EXPLICIT=0         # 1 once --ui/--no-ui is given
 TRY_MODE=all          # all | first
-SCAN_SECS=20
+SCAN_SECS=20          # -t value: max seconds to scan (the ceiling)
+T_EXPLICIT=0          # 1 once -t is given
+SCAN_ROUNDS=20        # seconds the scanner actually loops (set per phase)
+SCAN_STABLE=12        # stop early once no new SSID appears for this long
 DO_LIST_IFACES=0
+
+# macOS CoreWLAN (and the Linux backends) only refresh the radio scan every
+# ~10 s, so repeated scans surface new networks in steps. We therefore keep
+# scanning until the discovered count holds steady for SCAN_STABLE seconds
+# (a quiet place settles fast) or we hit the ceiling (a crowded one keeps
+# finding more up to that limit).
 
 usage() {
   cat <<EOF
@@ -35,7 +44,10 @@ options:
   -f, --first             just join the strongest network that accepts the
                           password, without trying the rest (non-interactive
                           unless --ui is also given); -1 is an alias
-  -t, --timeout N         seconds to scan before trying (default $SCAN_SECS)
+  -t, --timeout N         cap scanning at N seconds; it stops early once no new
+                          networks appear (default 20; the list view scans up to
+                          45 unless -t is given, since macOS reveals networks in
+                          ~10s steps)
   -i, --interface IFACE   use a specific Wi-Fi interface
       --no-ui             non-interactive: scan, try strongest-first, print
       --ui                force the interactive list
@@ -61,7 +73,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -i|--interface) shift; IFACE="${1:-}" ;;
     -f|-1|--first) TRY_MODE=first ;;
-    -t|--timeout|--scan-secs) shift; SCAN_SECS="${1:-20}" ;;
+    -t|--timeout|--scan-secs) shift; SCAN_SECS="${1:-20}"; T_EXPLICIT=1 ;;
     --no-ui) WANT_UI=no; UI_EXPLICIT=1 ;;
     --ui) WANT_UI=yes; UI_EXPLICIT=1 ;;
     --preserve-history) WIFI_HISTORY_PRESERVE=1 ;;
@@ -215,7 +227,7 @@ if [ "$OS" = Darwin ] && xcode-select -p >/dev/null 2>&1 && xcrun --find swift >
 fi
 
 scan_macos_swift() {  # $1 iface (CoreWLAN uses system default) $2 outfile
-  /usr/bin/swift - "$2" "$SCAN_SECS" <<'SWIFT' 2>/dev/null
+  /usr/bin/swift - "$2" "$SCAN_ROUNDS" <<'SWIFT' 2>/dev/null
 import CoreWLAN
 import Foundation
 let out = CommandLine.arguments[1]
@@ -314,10 +326,10 @@ JS
     | awk -F "$(printf '\t')" '!seen[$3]++' > "$2"
 }
 
-scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_SECS)
+scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
   local endt tabc
   tabc="$(printf '\t')"
-  endt=$(( $(date +%s) + SCAN_SECS ))
+  endt=$(( $(date +%s) + SCAN_ROUNDS ))
   : > "$2"
   while [ "$(date +%s)" -lt "$endt" ]; do
     { nmcli dev wifi rescan ifname "$1" >/dev/null 2>&1 \
@@ -687,13 +699,28 @@ SCAN_PID=""
 LAST_JOINED=""
 
 start_scan() {
+  # Enable job control just long enough that the scanner becomes its own
+  # process-group leader; that lets stop_scan reap the backend (swift/nmcli/iw)
+  # too, not just the shell subshell that launched it.
+  set -m 2>/dev/null
   run_scanner "$IFACE" "$SCANFILE" &
   SCAN_PID=$!
+  set +m 2>/dev/null
+}
+
+stop_scan() {  # stop the background scanner and its whole process group
+  [ -n "${SCAN_PID:-}" ] || return 0
+  kill -TERM "-$SCAN_PID" 2>/dev/null || kill "$SCAN_PID" 2>/dev/null
+  wait "$SCAN_PID" 2>/dev/null
+  SCAN_PID=""
 }
 
 phase_scan() {
   PHASE_LABEL="${C_YEL}scanning...${C_RST}"
   STATUS_LINE="looking for networks -- press any key to start trying what's found"
+  # The list view is thorough: scan until discovery settles, up to a generous
+  # ceiling (crowded hotels keep revealing rooms for a while). -t overrides it.
+  if [ "$T_EXPLICIT" = 1 ]; then SCAN_ROUNDS="$SCAN_SECS"; else SCAN_ROUNDS=45; fi
   start_scan
   if [ "$TESTING" = 1 ]; then
     wait "$SCAN_PID" 2>/dev/null
@@ -701,18 +728,26 @@ phase_scan() {
     draw
     return 0
   fi
+  local start now c best=-1 last_change
+  start="$(date +%s)"; last_change="$start"
   while kill -0 "$SCAN_PID" 2>/dev/null; do
     load_scan "$SCANFILE"
-    STATUS_LINE="found $(count) so far -- press any key to try them now (q to quit)"
+    c="$(count)"
+    now="$(date +%s)"
+    [ "$c" -gt "$best" ] && { best="$c"; last_change="$now"; }
+    STATUS_LINE="found $c so far -- press any key to try them now (q to quit)"
     draw
+    # Stop once the count has held steady a while, or at the ceiling.
+    [ "$c" -gt 0 ] && [ $((now - last_change)) -ge "$SCAN_STABLE" ] && break
+    [ $((now - start)) -ge "$SCAN_ROUNDS" ] && break
     if poll_key; then
       case "$KEY" in
-        QUIT) kill "$SCAN_PID" 2>/dev/null; wait "$SCAN_PID" 2>/dev/null; return 1 ;;
-        *) kill "$SCAN_PID" 2>/dev/null; wait "$SCAN_PID" 2>/dev/null; break ;;
+        QUIT) stop_scan; return 1 ;;
+        *) break ;;
       esac
     fi
   done
-  wait "$SCAN_PID" 2>/dev/null
+  stop_scan
   load_scan "$SCANFILE"
   draw
   return 0
@@ -802,7 +837,25 @@ phase_browse() {
 run_plain() {
   echo "using interface: $IFACE"
   echo "scanning..."
-  run_scanner "$IFACE" "$SCANFILE"
+  SCAN_ROUNDS="$SCAN_SECS"
+  start_scan
+  if [ "${WIFI_TEST:-0}" = 1 ]; then
+    wait "$SCAN_PID" 2>/dev/null
+  else
+    # -f only needs the strongest, which the first scan already has, so stop as
+    # soon as anything is found; otherwise scan until discovery settles.
+    local pstart pnow pc pbest=-1 plast
+    pstart="$(date +%s)"; plast="$pstart"
+    while kill -0 "$SCAN_PID" 2>/dev/null; do
+      load_scan "$SCANFILE"; pc="$(count)"; pnow="$(date +%s)"
+      [ "$pc" -gt "$pbest" ] && { pbest="$pc"; plast="$pnow"; }
+      [ "$TRY_MODE" = first ] && [ "$pc" -gt 0 ] && break
+      [ "$pc" -gt 0 ] && [ $((pnow - plast)) -ge "$SCAN_STABLE" ] && break
+      [ $((pnow - pstart)) -ge "$SCAN_ROUNDS" ] && break
+      sleep 1
+    done
+  fi
+  stop_scan
   load_scan "$SCANFILE"
   if [ "$REDACTED" = 1 ]; then
     printf '%s\n' "$SCAN_MSG" >&2
@@ -885,7 +938,7 @@ TMPDIR_BASE="${TMPDIR:-/tmp}"
 SCANFILE="$(mktemp "${TMPDIR_BASE%/}/wifi.XXXXXX" 2>/dev/null)" || SCANFILE="${TMPDIR_BASE%/}/wifi.$$"
 # Clean up on any exit: restore the terminal, remove scratch files and stop the
 # background scanner. INT/TERM just exit, which runs this same EXIT trap.
-trap 'tui_restore; rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null; [ -n "${SCAN_PID:-}" ] && kill "$SCAN_PID" 2>/dev/null' EXIT
+trap 'tui_restore; rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null; [ -n "${SCAN_PID:-}" ] && { kill -TERM "-$SCAN_PID" 2>/dev/null || kill "$SCAN_PID" 2>/dev/null; }' EXIT
 trap 'exit 130' INT TERM
 
 # decide UI vs plain

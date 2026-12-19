@@ -160,6 +160,24 @@ else
   note "read-timeout pty probe skipped (python3 not found)"
 fi
 
+# --- regression guard: the scanner's backend must be reaped, not orphaned ----
+# Killing only the shell subshell leaves the swift/nmcli backend running for the
+# rest of the scan window. start_scan therefore makes the scanner its own
+# process-group leader and stop_scan kills the whole group (negative PID).
+if awk '/^start_scan\(\) \{/,/^\}/' "$WIFI" | grep -q 'set -m' \
+   && awk '/^stop_scan\(\) \{/,/^\}/' "$WIFI" | grep -q 'kill -TERM "-\$SCAN_PID"'; then
+  ok "scanner runs in its own process group and is reaped as a group"
+else
+  bad "stop_scan may orphan the scan backend (no process-group kill)"
+fi
+
+# --- regression guard: the live scan keeps going until discovery settles ------
+if awk '/^phase_scan\(\) \{/,/^\}/' "$WIFI" | grep -q 'SCAN_STABLE'; then
+  ok "live scan uses a plateau (keeps finding networks past the first scan)"
+else
+  bad "phase_scan has no plateau -- only the first scan's networks will show"
+fi
+
 echo
 echo "-------------------------"
 printf 'passed %d, failed %d\n' "$pass" "$fail"
