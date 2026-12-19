@@ -103,3 +103,16 @@ none is given, you are asked which to use.
   visible in that process's arguments on your own machine while joining. This is
   how those tools work; the password is never written to a file or transmitted
   by this script.
+
+## Development
+
+Run the checks with:
+
+```sh
+./check_all.sh
+```
+
+This runs `bash -n`, `shellcheck` (when installed), and the behavioural tests in
+`tests/run.sh`. The tests drive the script through built-in `WIFI_TEST=1` hooks
+that feed fake scan results, so they never touch Wi-Fi hardware or join a
+network.

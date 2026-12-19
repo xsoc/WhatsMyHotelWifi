@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Behavioural tests for wifi.sh.
+#
+# These run entirely against the WIFI_TEST=1 data-only hooks built into
+# wifi.sh: no Wi-Fi hardware is touched and no network is ever joined or left.
+# The hooks only feed fake scan results and decide which fake SSIDs "accept"
+# the password, so the script's own logic (ordering, sweep, history, the TUI
+# key handling, sanitising) is exercised end to end.
+#
+# Portable to bash 3.2 (the /bin/bash that ships with macOS) and Linux.
+
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+WIFI="$here/../wifi.sh"
+BASH_BIN="${BASH_BIN:-/bin/bash}"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/wifi-test.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+pass=0
+fail=0
+out="$work/out"
+
+# A three-network scan, intentionally NOT pre-sorted, so we also prove that
+# load_scan does the strongest-first ordering itself.
+scan="$work/scan.tsv"
+printf '%s\t%s\t%s\n' \
+  50 '-75 dBm' CCC \
+  90 '-55 dBm' AAA \
+  70 '-65 dBm' BBB > "$scan"
+
+# run <name> <expected-exit> [ENV=VALUE ...] -- [wifi.sh args ...]
+# Each ENV=VALUE is one argument, so values may contain newlines. The base
+# environment below is always applied first; later overrides win.
+LAST_OUT=""
+run() {
+  name="$1"; want="$2"; shift 2
+  overrides=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do overrides+=("$1"); shift; done
+  [ "${1:-}" = "--" ] && shift
+  base=(
+    WIFI_TEST=1
+    WIFI_FAKE_IFACES=wlan-test0
+    "WIFI_FAKE_SCAN=$scan"
+    "WIFI_HISTORY_DIR=$work/hist"
+    WIFI_FORCE_COLOR=1
+  )
+  rm -rf "$work/hist"
+  env "${base[@]}" "${overrides[@]}" "$BASH_BIN" "$WIFI" "$@" </dev/null >"$out" 2>&1
+  got=$?
+  LAST_OUT="$(cat "$out")"
+  if [ "$got" = "$want" ]; then
+    pass=$((pass + 1)); printf 'ok   %-26s (exit %s)\n' "$name" "$got"
+  else
+    fail=$((fail + 1)); printf 'FAIL %-26s (exit %s, wanted %s)\n' "$name" "$got" "$want"
+    printf '%s\n' "$LAST_OUT" | sed 's/^/       | /'
+  fi
+}
+
+ok()   { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad()  { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
+
+echo "wifi.sh behavioural tests"
+echo "========================="
+
+# --- exit-code contract -----------------------------------------------------
+run "join succeeds"        0  "WIFI_FAKE_GOOD=AAA"                  -- --no-ui pw
+run "no network accepts"   1  "WIFI_FAKE_GOOD=__none__"             -- --no-ui pw
+run "-f one-shot join"     0  "WIFI_FAKE_GOOD=$(printf 'BBB\nCCC')" -- -f pw
+run "no password given"    2  "WIFI_FAKE_GOOD=AAA"                  -- --no-ui
+run "--list-interfaces"    0  "WIFI_FAKE_GOOD=AAA"                  -- --list-interfaces
+run "--help"               0  "WIFI_FAKE_GOOD=AAA"                  -- --help
+
+# --- interactive TUI (driven by scripted keys, no real terminal) ------------
+run "TUI quit"             0  "WIFI_FAKE_GOOD=$(printf 'AAA\nCCC')" "WIFI_TEST_KEYS=QUIT"            -- pw
+run "TUI navigate + join"  0  "WIFI_FAKE_GOOD=$(printf 'AAA\nCCC')" "WIFI_TEST_KEYS=DOWN ENTER QUIT" -- pw
+run "TUI all fail"         1  "WIFI_FAKE_GOOD=__none__"             "WIFI_TEST_KEYS=QUIT"            -- pw
+
+# --- redacted SSIDs (no Location permission) --------------------------------
+run "redacted scan"        1  "WIFI_FAKE_SCAN=" "WIFI_FAKE_REDACTED=1" "WIFI_FAKE_GOOD=__none__" "WIFI_TEST_KEYS=QUIT" -- pw
+
+# --- ordering: strongest signal first, from an unsorted scan ----------------
+run "strongest-first order" 0 "WIFI_FAKE_GOOD=AAA" "WIFI_TEST_KEYS=QUIT" -- pw
+order="$(printf '%s\n' "$LAST_OUT" \
+  | sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' \
+  | grep -oE 'AAA|BBB|CCC' | awk '!seen[$0]++' | paste -sd, -)"
+if [ "$order" = "AAA,BBB,CCC" ]; then
+  ok "list order is AAA,BBB,CCC"
+else
+  bad "list order was '$order', wanted AAA,BBB,CCC"
+fi
+
+# --- security: a hostile SSID name cannot inject terminal escapes -----------
+# The SSID carries real ESC and BEL bytes; safe_text must replace every
+# control byte with '?', so the name renders as the printable string below.
+evilscan="$work/evil.tsv"
+printf '%s\t%s\t%b\n' 80 '-60 dBm' 'Evil\033[31mX\033[0m\007End' > "$evilscan"
+run "SSID escapes sanitised" 1 "WIFI_FAKE_SCAN=$evilscan" "WIFI_FAKE_GOOD=__none__" "WIFI_TEST_KEYS=QUIT" -- pw
+if printf '%s' "$LAST_OUT" | grep -qF 'Evil?[31mX?[0m?End'; then
+  ok "hostile SSID rendered inert (control bytes -> ?)"
+else
+  bad "hostile SSID was not sanitised as expected"
+fi
+
+# --- history rollover -------------------------------------------------------
+day=86400
+now="$(date +%s)"
+mk_hist() {
+  mkdir -p "$work/hist"
+  {
+    printf '%s\t%s\n' "$((now - 2 * day))"  "Recent"
+    printf '%s\t%s\n' "$((now - 40 * day))" "Ancient"
+    printf 'garbage line\n'
+  } > "$work/hist/history.tsv"
+}
+hist_run() {  # extra wifi.sh args in "$@"
+  env WIFI_TEST=1 WIFI_FAKE_IFACES=wlan-test0 "WIFI_FAKE_SCAN=$scan" \
+      "WIFI_HISTORY_DIR=$work/hist" WIFI_FAKE_GOOD=__none__ WIFI_TEST_KEYS=QUIT \
+      "$BASH_BIN" "$WIFI" "$@" pw </dev/null >/dev/null 2>&1
+}
+hfile="$work/hist/history.tsv"
+
+mk_hist; hist_run
+if grep -q 'Recent' "$hfile" 2>/dev/null \
+   && ! grep -q 'Ancient' "$hfile" 2>/dev/null \
+   && ! grep -q 'garbage' "$hfile" 2>/dev/null; then
+  ok "history rollover drops >7d and malformed, keeps recent"
+else
+  bad "history rollover: $(tr '\n' '|' < "$hfile" 2>/dev/null)"
+fi
+
+mk_hist; hist_run --preserve-history
+if grep -q 'Ancient' "$hfile" 2>/dev/null; then
+  ok "--preserve-history keeps old entries"
+else
+  bad "--preserve-history dropped old entries"
+fi
+
+echo
+echo "-------------------------"
+printf 'passed %d, failed %d\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
