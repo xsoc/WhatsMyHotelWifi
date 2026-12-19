@@ -16,14 +16,15 @@ TRY_MODE=all          # all | first
 SCAN_SECS=20          # -t value: max seconds to scan (the ceiling)
 T_EXPLICIT=0          # 1 once -t is given
 SCAN_ROUNDS=20        # seconds the scanner actually loops (set per phase)
-SCAN_STABLE=12        # stop early once no new SSID appears for this long
+SCAN_FLOOR=18         # scan at least this long before an early (plateau) stop
+SCAN_STABLE=10        # after the floor, stop once no new SSID for this long
 DO_LIST_IFACES=0
 
 # macOS CoreWLAN (and the Linux backends) only refresh the radio scan every
-# ~10 s, so repeated scans surface new networks in steps. We therefore keep
-# scanning until the discovered count holds steady for SCAN_STABLE seconds
-# (a quiet place settles fast) or we hit the ceiling (a crowded one keeps
-# finding more up to that limit).
+# ~10 s, so repeated scans surface new networks in bursts, not one by one. We
+# scan for at least SCAN_FLOOR seconds (a couple of those refresh cycles, so you
+# actually see the list grow), then stop once the count has been quiet for
+# SCAN_STABLE, or at the ceiling (a crowded place keeps finding more up to it).
 
 usage() {
   cat <<EOF
@@ -728,18 +729,21 @@ phase_scan() {
     draw
     return 0
   fi
-  local start now c best=-1 last_change
+  local start now c best=-1 last_change el tick=0 sc spin='|/-'$'\\'
   start="$(date +%s)"; last_change="$start"
   while kill -0 "$SCAN_PID" 2>/dev/null; do
     load_scan "$SCANFILE"
     c="$(count)"
     now="$(date +%s)"
     [ "$c" -gt "$best" ] && { best="$c"; last_change="$now"; }
-    STATUS_LINE="found $c so far -- press any key to try them now (q to quit)"
+    el=$((now - start)); tick=$((tick + 1)); sc="${spin:$((tick % 4)):1}"
+    # The spinner + elapsed seconds change every redraw, so it's clearly live
+    # even while the list sits still between the radio's ~10 s refreshes.
+    STATUS_LINE="scanning ${el}s ${sc}  found ${c} (more appear every few seconds) -- any key to try, q quit"
     draw
-    # Stop once the count has held steady a while, or at the ceiling.
-    [ "$c" -gt 0 ] && [ $((now - last_change)) -ge "$SCAN_STABLE" ] && break
-    [ $((now - start)) -ge "$SCAN_ROUNDS" ] && break
+    # Scan at least the floor, then stop once discovery is quiet, or at the ceiling.
+    [ "$el" -ge "$SCAN_FLOOR" ] && [ "$c" -gt 0 ] && [ $((now - last_change)) -ge "$SCAN_STABLE" ] && break
+    [ "$el" -ge "$SCAN_ROUNDS" ] && break
     if poll_key; then
       case "$KEY" in
         QUIT) stop_scan; return 1 ;;
@@ -850,7 +854,7 @@ run_plain() {
       load_scan "$SCANFILE"; pc="$(count)"; pnow="$(date +%s)"
       [ "$pc" -gt "$pbest" ] && { pbest="$pc"; plast="$pnow"; }
       [ "$TRY_MODE" = first ] && [ "$pc" -gt 0 ] && break
-      [ "$pc" -gt 0 ] && [ $((pnow - plast)) -ge "$SCAN_STABLE" ] && break
+      [ $((pnow - pstart)) -ge "$SCAN_FLOOR" ] && [ "$pc" -gt 0 ] && [ $((pnow - plast)) -ge "$SCAN_STABLE" ] && break
       [ $((pnow - pstart)) -ge "$SCAN_ROUNDS" ] && break
       sleep 1
     done

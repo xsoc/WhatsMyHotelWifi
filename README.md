@@ -89,11 +89,13 @@ none is given, you are asked which to use.
 
 ## Notes
 
-- Networks appear in the list a few at a time. macOS (and the Linux scanners)
-  only refresh the radio scan every ~10 seconds, so repeated scans reveal more
-  networks in steps. The list view keeps scanning until the count stops growing
-  for a while, then moves on — so in a crowded place (a hotel with many rooms on
-  one password) you will see the list fill out over the first 20–40 seconds.
+- Networks appear in the list a few at a time, not one by one. macOS (and the
+  Linux scanners) only refresh the radio scan every ~10 seconds, so each refresh
+  reveals another batch. A live timer and spinner in the header show it is still
+  scanning between batches. The list view keeps scanning until the count stops
+  growing for a while, then moves on — so in a crowded place (a hotel with many
+  rooms on one password) you will see the list fill out over the first 20–40
+  seconds.
   `-t N` caps the scan at N seconds; it still stops early once no new networks
   appear. `-f` skips all this and joins the strongest match straight away.
 - macOS may hide network names (showing `<redacted>`) from tools without
