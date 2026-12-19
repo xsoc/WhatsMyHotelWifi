@@ -1,96 +1,834 @@
 #!/usr/bin/env bash
+# WhatsMyHotelWifi -- find and join the Wi-Fi when you have the password but
+# not the network name. Interactive terminal UI by default.
 set -u
 
-if [ $# -lt 1 ]; then
-  echo "usage: wifi.sh <wifi-password>"
-  exit 2
+PROG=${0##*/}
+
+# ---------------------------------------------------------------------------
+# options
+# ---------------------------------------------------------------------------
+PW=""
+IFACE=""
+WANT_UI=auto          # auto | yes | no
+TRY_MODE=all          # all | first
+SCAN_SECS=20
+DO_LIST_IFACES=0
+
+usage() {
+  cat <<EOF
+usage: $PROG [options] <wifi-password>
+
+Scan for Wi-Fi networks and try a known password against them, strongest
+signal first -- for when you have the password but not the network name.
+
+By default it opens an interactive list: networks appear as they are found,
+each is tried and marked with a tick or cross, then the cursor rests on the
+strongest network that accepted the password. Move with the arrow keys and
+press Enter to (re)join another -- handy when many nearby networks share one
+password (e.g. one per hotel room) and the first success is not your room.
+
+options:
+  -i, --interface IFACE   use a specific Wi-Fi interface
+  -1, --first             stop the first sweep at the first network that works
+      --scan-secs N       seconds to scan before trying (default $SCAN_SECS)
+      --no-ui             non-interactive: scan, try strongest-first, print
+      --list-interfaces   list detected Wi-Fi interfaces and exit
+  -h, --help              show this help
+
+interactive keys:
+  up/down (or k/j)  move        enter   join the selected network
+  t                 try selected        a   try all remaining
+  s / esc           stop the sweep      r   rescan
+  q                 quit
+
+history of networks you have joined is kept locally only (never transmitted)
+and marks familiar networks with a star. Set WIFI_HISTORY_DIR to relocate it,
+or WIFI_NO_HISTORY=1 to disable it.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i|--interface) shift; IFACE="${1:-}" ;;
+    -1|--first) TRY_MODE=first ;;
+    --scan-secs) shift; SCAN_SECS="${1:-20}" ;;
+    --no-ui) WANT_UI=no ;;
+    --ui) WANT_UI=yes ;;
+    --list-interfaces) DO_LIST_IFACES=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+  shift
+done
+[ $# -gt 0 ] && PW="$1"
+
+case "$SCAN_SECS" in ''|*[!0-9]*) SCAN_SECS=20 ;; esac
+[ "$SCAN_SECS" -lt 1 ] && SCAN_SECS=1
+
+OS="$(uname 2>/dev/null || echo unknown)"
+
+# ---------------------------------------------------------------------------
+# history (local only)
+# ---------------------------------------------------------------------------
+if [ -n "${WIFI_HISTORY_DIR:-}" ]; then
+  HIST_DIR="$WIFI_HISTORY_DIR"
+elif [ "$OS" = Darwin ]; then
+  HIST_DIR="$HOME/Library/Application Support/whatsmyhotelwifi"
+else
+  HIST_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/whatsmyhotelwifi"
 fi
-PW="$1"
+HIST="$HIST_DIR/history.tsv"
 
-DEV="$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2; exit}')"
-[ -z "$DEV" ] && DEV="en0"
-echo "using interface: $DEV"
+history_add() {   # $1 ssid
+  [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
+  mkdir -p "$HIST_DIR" 2>/dev/null && chmod 700 "$HIST_DIR" 2>/dev/null
+  printf '%s\t%s\n' "$(date +%s)" "$1" >> "$HIST" 2>/dev/null
+  chmod 600 "$HIST" 2>/dev/null
+  return 0
+}
+# sets HMARK (star or empty) and HAGE (human age or empty)
+history_mark() {  # $1 ssid
+  HMARK=""; HAGE=""
+  [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
+  [ -f "$HIST" ] || return 0
+  local last
+  last="$(awk -F'\t' -v s="$1" '$2==s{t=$1} END{if(t!="")print t}' "$HIST" 2>/dev/null)"
+  [ -n "$last" ] || return 0
+  HMARK="*"
+  local now d
+  now="$(date +%s)"
+  d=$(( (now - last) / 86400 ))
+  if [ "$d" -le 0 ]; then HAGE="today"; else HAGE="${d}d"; fi
+  return 0
+}
 
-ssids=""
-# Check for developer tools first: without them, /usr/bin/swift opens an install dialog.
-if xcode-select -p >/dev/null 2>&1 && xcrun --find swift >/dev/null 2>&1; then
-ssids="$(/usr/bin/swift - <<'SWIFT'
+# ---------------------------------------------------------------------------
+# interfaces
+# ---------------------------------------------------------------------------
+list_ifaces() {
+  if [ -n "${WIFI_IFACE_CMD:-}" ]; then
+    eval "$WIFI_IFACE_CMD"
+  elif [ "$OS" = Darwin ]; then
+    networksetup -listallhardwareports 2>/dev/null \
+      | awk '/Wi-Fi|AirPort/{getline; if ($2 != "") print $2}'
+  elif command -v nmcli >/dev/null 2>&1; then
+    nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1}'
+  elif command -v iw >/dev/null 2>&1; then
+    iw dev 2>/dev/null | awk '/Interface/{print $2}'
+  fi
+}
+
+default_iface() {
+  local f
+  f="$(list_ifaces | head -1)"
+  if [ -z "$f" ]; then
+    [ "$OS" = Darwin ] && f="en0" || f="wlan0"
+  fi
+  printf '%s' "$f"
+}
+
+# ---------------------------------------------------------------------------
+# scanning -- a backend WRITES "quality<TAB>raw<TAB>ssid" lines to a file,
+# deduped by ssid and sorted strongest-first, refreshing it as it goes.
+# quality is 0..100 (higher better); -1 means unknown. ssid has no tab/newline.
+# A backend may create "$outfile.redacted" to signal hidden names, or
+# "$outfile.msg" with a one-line note to show the user.
+# ---------------------------------------------------------------------------
+SWIFT_OK=0
+if [ "$OS" = Darwin ] && xcode-select -p >/dev/null 2>&1 && xcrun --find swift >/dev/null 2>&1; then
+  SWIFT_OK=1
+fi
+
+scan_macos_swift() {  # $1 iface (CoreWLAN uses system default) $2 outfile
+  /usr/bin/swift - "$2" "$SCAN_SECS" <<'SWIFT' 2>/dev/null
 import CoreWLAN
 import Foundation
-guard let i = CWWiFiClient.shared().interface() else { exit(1) }
-var best = [String: Int]()  // SSID -> strongest RSSI seen on any BSSID or band
-for _ in 0..<20 {
-  if let nets = try? i.scanForNetworks(withName: nil) {
+let out = CommandLine.arguments[1]
+let rounds = Int(CommandLine.arguments[2]) ?? 20
+guard let iface = CWWiFiClient.shared().interface() else { exit(1) }
+var best = [String: Int]()   // ssid -> strongest rssi (dBm); 0 means unknown
+func clean(_ s: String) -> String {
+  return s.replacingOccurrences(of: "\t", with: " ")
+          .replacingOccurrences(of: "\n", with: " ")
+          .replacingOccurrences(of: "\r", with: " ")
+}
+func flush() {
+  var rows = [(Int, String)]()
+  for (s, r) in best {
+    let q = (r == 0) ? -1 : max(0, min(100, 2 * (r + 100)))
+    rows.append((q, "\(q)\t\(r == 0 ? "?" : "\(r) dBm")\t\(s)"))
+  }
+  rows.sort { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
+  let body = rows.map { $0.1 }.joined(separator: "\n")
+  let tmp = out + ".tmp"
+  try? (body + (body.isEmpty ? "" : "\n")).write(toFile: tmp, atomically: true, encoding: .utf8)
+  rename(tmp, out)
+}
+for _ in 0..<rounds {
+  if let nets = try? iface.scanForNetworks(withName: nil) {
     for n in nets {
-      if let s = n.ssid, !s.isEmpty {
-        let rssi = n.rssiValue == 0 ? Int.min : n.rssiValue  // 0 means no reading
-        best[s] = max(best[s] ?? Int.min, rssi)
+      guard let raw = n.ssid else { continue }
+      let s = clean(raw)
+      if s.isEmpty { continue }
+      let r = n.rssiValue
+      if let prev = best[s] {
+        if r != 0 && (prev == 0 || r > prev) { best[s] = r }
+      } else {
+        best[s] = r
       }
     }
   }
+  flush()
   Thread.sleep(forTimeInterval: 1.0)
 }
-// strongest first, ties by name
-for (s, _) in best.sorted(by: { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }) { print(s) }
+flush()
 SWIFT
-)"
-fi
+}
 
-# Fallback with built-in tools only, for when Swift is missing or lists nothing.
-if [ -z "$ssids" ]; then
-echo "no results from Swift, scanning with system_profiler"
-# The first output line is a status word, the rest are SSIDs.
-report="$(PROFILE="$(system_profiler -json SPAirPortDataType 2>/dev/null)" osascript -l JavaScript 2>/dev/null <<'JS'
+scan_macos_sysprofile() {  # $1 iface $2 outfile  (one-shot)
+  local report status
+  report="$(PROFILE="$(system_profiler -json SPAirPortDataType 2>/dev/null)" \
+    osascript -l JavaScript 2>/dev/null <<'JS'
 function run() {
   var env = $.NSProcessInfo.processInfo.environment
-  var root = JSON.parse(ObjC.unwrap(env.objectForKey("PROFILE")))
-  var best = new Map()  // SSID -> strongest signal in dBm
-  var hidden = 0, signals = 0
-  root.SPAirPortDataType[0].spairport_airport_interfaces.forEach(function (i) {
-    var nets = (i.spairport_airport_other_local_wireless_networks || []).slice()
-    if (i.spairport_current_network_information) nets.push(i.spairport_current_network_information)
-    nets.forEach(function (n) {
-      var name = n._name
-      if (!name || /[\r\n]/.test(name)) return
-      if (name === "<redacted>") { hidden++; return }
-      var rssi = parseInt(n.spairport_signal_noise, 10)  // "-50 dBm / -90 dBm"
-      if (rssi) signals++
-      else rssi = -Infinity
-      if (!best.has(name) || rssi > best.get(name)) best.set(name, rssi)
+  var raw = ObjC.unwrap(env.objectForKey("PROFILE"))
+  var root; try { root = JSON.parse(raw) } catch (e) { return "error" }
+  var best = {}, order = [], hidden = 0, signals = 0
+  function clean(s){ return String(s).replace(/[\t\r\n]/g, " ") }
+  ;(root.SPAirPortDataType || []).forEach(function (blk) {
+    ;(blk.spairport_airport_interfaces || []).forEach(function (i) {
+      var nets = (i.spairport_airport_other_local_wireless_networks || []).slice()
+      if (i.spairport_current_network_information) nets.push(i.spairport_current_network_information)
+      nets.forEach(function (n) {
+        var name = n._name
+        if (!name) return
+        if (name === "<redacted>") { hidden++; return }
+        name = clean(name)
+        if (name === "") return
+        var rssi = parseInt(n.spairport_signal_noise, 10)   // "-50 dBm / -90 dBm"
+        if (!(rssi < 0)) rssi = 0; else signals++
+        if (!(name in best)) { best[name] = rssi; order.push(name) }
+        else if (rssi < 0 && (best[name] === 0 || rssi > best[name])) best[name] = rssi
+      })
     })
   })
-  if (!best.size) return hidden ? "redacted" : "none"
-  var names = Array.from(best.keys())
-  if (signals) names.sort(function (a, b) {
-    if (best.get(a) !== best.get(b)) return best.get(b) - best.get(a)
-    return a < b ? -1 : 1
+  if (order.length === 0) return hidden ? "redacted" : "none"
+  var lines = [signals ? "sorted" : "unsorted"]
+  order.forEach(function (name) {
+    var r = best[name]
+    var q = (r < 0) ? Math.max(0, Math.min(100, 2 * (r + 100))) : -1
+    lines.push(q + "\t" + (r < 0 ? (r + " dBm") : "?") + "\t" + name)
   })
-  return [signals ? "sorted" : "unsorted"].concat(names).join("\n")
+  return lines.join("\n")
 }
 JS
 )"
-case "${report%%$'\n'*}" in
-  sorted) ;;
-  unsorted) echo "no signal strength available: networks are tried unsorted" ;;
-  none) ;;
-  redacted)
-    echo "macOS hid the network names (<redacted>), so there is nothing to try." >&2
-    echo "Allow Location Services for your terminal app (System Settings > Privacy & Security)," >&2
-    echo "or install Swift with: xcode-select --install" >&2
-    exit 1 ;;
-  *) echo "could not read the Wi-Fi scan from system_profiler" >&2; exit 1 ;;
-esac
-ssids="$(printf '%s\n' "$report" | sed 1d)"
+  status="${report%%$'\n'*}"
+  case "$status" in
+    redacted)
+      : > "$2"
+      printf 'macOS hid the network names (<redacted>). Grant Location access to your\nterminal (System Settings > Privacy & Security > Location Services), or install\nSwift with: xcode-select --install\n' > "$2.redacted"
+      return 0 ;;
+    none)       : > "$2"; return 0 ;;
+    error|'')   : > "$2"; printf 'could not read the Wi-Fi scan from system_profiler\n' > "$2.msg"; return 0 ;;
+    unsorted)   printf 'no signal strength reported; order is approximate\n' > "$2.msg" ;;
+    sorted)     : ;;
+  esac
+  printf '%s\n' "$report" | sed 1d \
+    | sort -t "$(printf '\t')" -k1,1nr -k3 \
+    | awk -F "$(printf '\t')" '!seen[$3]++' > "$2"
+}
+
+scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_SECS)
+  local endt tabc
+  tabc="$(printf '\t')"
+  endt=$(( $(date +%s) + SCAN_SECS ))
+  : > "$2"
+  while [ "$(date +%s)" -lt "$endt" ]; do
+    { nmcli dev wifi rescan ifname "$1" >/dev/null 2>&1 \
+      || nmcli dev wifi rescan >/dev/null 2>&1; } || true
+    nmcli -t -e yes -f SIGNAL,SSID dev wifi list ifname "$1" 2>/dev/null \
+      | awk '{
+          i = index($0, ":"); if (i == 0) next
+          sig = substr($0, 1, i-1); ssid = substr($0, i+1)
+          if (sig !~ /^[0-9]+$/) next
+          gsub(/\\:/, ":", ssid); gsub(/\\\\/, "\\", ssid)
+          gsub(/[\t\r\n]/, " ", ssid)
+          if (ssid == "") next
+          print sig "\t" sig "%\t" ssid
+        }' \
+      | sort -t "$tabc" -k1,1nr -k3 \
+      | awk -F "$tabc" '!seen[$3]++' > "$2.tmp" 2>/dev/null
+    mv "$2.tmp" "$2" 2>/dev/null
+    sleep 1
+  done
+  if [ ! -s "$2" ]; then
+    printf 'no networks seen via nmcli on %s\n' "$1" > "$2.msg"
+  fi
+}
+
+scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
+  local tabc; tabc="$(printf '\t')"
+  iw dev "$1" scan 2>/dev/null | awk '
+    /^BSS / { if (ssid != "") emit(); sig = ""; ssid = "" }
+    /signal:/ { sig = $2 }
+    /SSID:/ { line = $0; sub(/^[[:space:]]*SSID:[[:space:]]?/, "", line); ssid = line }
+    END { if (ssid != "") emit() }
+    function emit(  q, r) {
+      gsub(/[\t\r\n]/, " ", ssid)
+      if (ssid == "") return
+      r = sig + 0
+      if (r < 0) { q = int(2 * (r + 100)); if (q < 0) q = 0; if (q > 100) q = 100 }
+      else { q = -1 }
+      print q "\t" (r < 0 ? r " dBm" : "?") "\t" ssid
+    }' \
+    | sort -t "$tabc" -k1,1nr -k3 \
+    | awk -F "$tabc" '!seen[$3]++' > "$2" 2>/dev/null
+  if [ ! -s "$2" ]; then
+    printf 'no networks via iw (try running as root, or install nmcli)\n' > "$2.msg"
+  fi
+}
+
+run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
+  rm -f "$2" "$2.redacted" "$2.msg" "$2.tmp" 2>/dev/null
+  : > "$2"
+  if [ -n "${WIFI_SCAN_CMD:-}" ]; then
+    WIFI_IFACE="$1" WIFI_OUT="$2" eval "$WIFI_SCAN_CMD"
+    return 0
+  fi
+  if [ "$OS" = Darwin ]; then
+    if [ "$SWIFT_OK" = 1 ]; then
+      scan_macos_swift "$1" "$2"
+      [ -s "$2" ] && return 0
+    fi
+    scan_macos_sysprofile "$1" "$2"
+  elif command -v nmcli >/dev/null 2>&1; then
+    scan_linux_nmcli "$1" "$2"
+  elif command -v iw >/dev/null 2>&1; then
+    scan_linux_iw "$1" "$2"
+  else
+    printf 'no supported scanner found (need nmcli or iw on Linux)\n' > "$2.msg"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# joining -- returns 0 on success
+# ---------------------------------------------------------------------------
+join_network() {  # $1 iface $2 ssid $3 pw
+  if [ -n "${WIFI_JOIN_CMD:-}" ]; then
+    WIFI_IFACE="$1" WIFI_SSID="$2" WIFI_PW="$3" eval "$WIFI_JOIN_CMD"
+    return $?
+  fi
+  if [ "$OS" = Darwin ]; then
+    local out
+    out="$(networksetup -setairportnetwork "$1" "$2" "$3" 2>&1)"
+    [ -z "$out" ]
+    return $?
+  elif command -v nmcli >/dev/null 2>&1; then
+    nmcli dev wifi connect "$2" password "$3" ifname "$1" >/dev/null 2>&1
+    return $?
+  else
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# model: parallel arrays, index-aligned
+#   NAMES[] QUAL[] RAW[] STAT[]   STAT: 0 untried 1 ok 2 fail 3 trying
+# persistent status keyed by name (survives rescans): SNAME[] SVAL[]
+# ---------------------------------------------------------------------------
+NAMES=(); QUAL=(); RAW=(); STAT=()
+SNAME=(); SVAL=()
+
+stat_of() {  # $1 name -> echoes stored status or 0
+  local j=0 n=${#SNAME[@]}
+  while [ "$j" -lt "$n" ]; do
+    if [ "${SNAME[$j]}" = "$1" ]; then printf '%s' "${SVAL[$j]}"; return; fi
+    j=$((j+1))
+  done
+  printf '0'
+}
+set_stat() {  # $1 name $2 val
+  local j=0 n=${#SNAME[@]}
+  while [ "$j" -lt "$n" ]; do
+    if [ "${SNAME[$j]}" = "$1" ]; then SVAL[j]="$2"; return; fi
+    j=$((j+1))
+  done
+  SNAME+=("$1"); SVAL+=("$2")
+}
+
+SCAN_MSG=""
+REDACTED=0
+load_scan() {  # $1 scanfile  -> rebuild NAMES/QUAL/RAW/STAT from file
+  NAMES=(); QUAL=(); RAW=(); STAT=()
+  SCAN_MSG=""; REDACTED=0
+  [ -f "$1.redacted" ] && { REDACTED=1; SCAN_MSG="$(cat "$1.redacted" 2>/dev/null)"; }
+  [ -f "$1.msg" ] && SCAN_MSG="$(cat "$1.msg" 2>/dev/null)"
+  [ -f "$1" ] || return 0
+  # Sort strongest-first and dedupe by SSID here, so the ordering is guaranteed
+  # by the script rather than left to whichever scan backend produced the file.
+  local tabc q raw ssid
+  tabc="$(printf '\t')"
+  while IFS="$tabc" read -r q raw ssid; do
+    [ -n "${ssid:-}" ] || continue
+    case "$q" in ''|*[!0-9-]*) q=-1 ;; esac
+    NAMES+=("$ssid"); QUAL+=("$q"); RAW+=("$raw"); STAT+=("$(stat_of "$ssid")")
+  done < <(sort -t "$tabc" -k1,1nr -k3 "$1" 2>/dev/null | awk -F "$tabc" '!seen[$3]++')
+}
+
+count() { printf '%s' "${#NAMES[@]}"; }
+
+best_success_index() {  # strongest QUAL among STAT==1; -1 if none (sorted => first)
+  local i=0 n=${#NAMES[@]} best=-1 bq=-1000000
+  while [ "$i" -lt "$n" ]; do
+    if [ "${STAT[$i]}" = 1 ] && [ "${QUAL[$i]}" -gt "$bq" ]; then bq="${QUAL[$i]}"; best="$i"; fi
+    i=$((i+1))
+  done
+  printf '%s' "$best"
+}
+
+# ---------------------------------------------------------------------------
+# rendering
+# ---------------------------------------------------------------------------
+if [ -n "${WIFI_FORCE_COLOR:-}" ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RST=$'\e[0m'; C_DIM=$'\e[2m'; C_INV=$'\e[7m'; C_BLD=$'\e[1m'
+  C_GRN=$'\e[32m'; C_RED=$'\e[31m'; C_YEL=$'\e[33m'; C_CYN=$'\e[36m'
+elif [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RST=$'\e[0m'; C_DIM=$'\e[2m'; C_INV=$'\e[7m'; C_BLD=$'\e[1m'
+  C_GRN=$'\e[32m'; C_RED=$'\e[31m'; C_YEL=$'\e[33m'; C_CYN=$'\e[36m'
+else
+  C_RST=; C_DIM=; C_INV=; C_BLD=; C_GRN=; C_RED=; C_YEL=; C_CYN=
 fi
 
-count=$(printf '%s\n' "$ssids" | grep -c .)
-echo "found $count networks"
+term_size() {  # sets TROWS TCOLS
+  local sz
+  sz="$(stty size 2>/dev/null)"
+  TROWS="${sz%% *}"; TCOLS="${sz##* }"
+  case "$TROWS" in ''|*[!0-9]*) TROWS=24 ;; esac
+  case "$TCOLS" in ''|*[!0-9]*) TCOLS=80 ;; esac
+  [ "$TROWS" -lt 6 ] && TROWS=24
+  [ "$TCOLS" -lt 24 ] && TCOLS=80
+}
 
-while IFS= read -r ssid; do
-  [ -z "$ssid" ] && continue
-  echo "trying: $ssid"
-  out="$(networksetup -setairportnetwork "$DEV" "$ssid" "$PW" 2>&1)"
-  [ -z "$out" ] && { echo "JOINED: $ssid"; exit 0; }
-done <<< "$ssids"
-echo "No SSID accepted the password."
+bars() {  # $1 quality -> 5-cell bar
+  local q="$1" lvl i out=""
+  case "$q" in ''|*[!0-9-]*) q=-1 ;; esac
+  if [ "$q" -lt 0 ]; then printf '%s' "·····"; return; fi
+  lvl=$(( q * 5 / 100 )); [ "$lvl" -gt 5 ] && lvl=5
+  i=0
+  while [ "$i" -lt 5 ]; do
+    if [ "$i" -lt "$lvl" ]; then out="$out#"; else out="$out-"; fi
+    i=$((i+1))
+  done
+  printf '%s' "$out"
+}
+
+PHASE_LABEL=""
+STATUS_LINE=""
+CURSOR=0
+TOP=0
+
+draw() {
+  term_size
+  local list_rows header=4 footer=2
+  list_rows=$(( TROWS - header - footer ))
+  [ "$list_rows" -lt 1 ] && list_rows=1
+  local n; n="$(count)"
+
+  if [ "$CURSOR" -ge "$n" ]; then CURSOR=$(( n > 0 ? n-1 : 0 )); fi
+  [ "$CURSOR" -lt 0 ] && CURSOR=0
+  if [ "$CURSOR" -lt "$TOP" ]; then TOP="$CURSOR"; fi
+  if [ "$CURSOR" -ge $(( TOP + list_rows )) ]; then TOP=$(( CURSOR - list_rows + 1 )); fi
+  [ "$TOP" -lt 0 ] && TOP=0
+
+  local buf=""
+  buf="${buf}"$'\e[H'
+  buf="${buf}${C_BLD}${C_CYN} WhatsMyHotelWifi ${C_RST}  ${C_DIM}iface:${C_RST}${IFACE}  ${PHASE_LABEL}"$'\e[K\n'
+  buf="${buf} ${STATUS_LINE}"$'\e[K\n'
+  if [ "$TOP" -gt 0 ]; then
+    buf="${buf} ${C_DIM}   ^ more above (${TOP})${C_RST}"$'\e[K\n'
+  else
+    buf="${buf} ${C_DIM}  st  signal     bars  SSID${C_RST}"$'\e[K\n'
+  fi
+
+  local i="$TOP" shown=0
+  while [ "$i" -lt "$n" ] && [ "$shown" -lt "$list_rows" ]; do
+    local st="${STAT[$i]}" q="${QUAL[$i]}" raw="${RAW[$i]}" name="${NAMES[$i]}"
+    local glyph bar sig
+    bar="$(bars "$q")"
+    sig="$raw"
+    history_mark "$name"
+    local tail=""
+    [ -n "$HMARK" ] && tail=" ${C_YEL}${HMARK}${C_RST}${C_DIM}(${HAGE})${C_RST}"
+
+    case "$st" in
+      1) glyph="${C_GRN}v${C_RST}" ;;
+      2) glyph="${C_RED}x${C_RST}" ;;
+      3) glyph="${C_YEL}o${C_RST}" ;;
+      *) glyph=" " ;;
+    esac
+
+    # truncate name to fit
+    local maxname=$(( TCOLS - 24 ))
+    [ "$maxname" -lt 8 ] && maxname=8
+    local shortname="$name"
+    if [ "${#shortname}" -gt "$maxname" ]; then shortname="${shortname:0:$maxname}"; fi
+
+    if [ "$i" = "$CURSOR" ]; then
+      # '>' caret makes the cursor visible even with colors off; inverse adds
+      # emphasis when colors are on. Plain glyph avoids nested color codes.
+      local pg row
+      case "$st" in 1) pg="v" ;; 2) pg="x" ;; 3) pg="o" ;; *) pg=" " ;; esac
+      row="$(printf '> %s  %-10s %-5s %s' "$pg" "$sig" "$bar" "$shortname")"
+      buf="${buf}${C_INV}${row}${tail}${C_RST}"$'\e[K\n'
+    else
+      local row
+      row="$(printf '  %b  %-10s %-5s %s' "$glyph" "$sig" "$bar" "$shortname")"
+      buf="${buf}${row}${tail}"$'\e[K\n'
+    fi
+    i=$((i+1)); shown=$((shown+1))
+  done
+  # pad remaining list area
+  while [ "$shown" -lt "$list_rows" ]; do
+    buf="${buf}"$'\e[K\n'; shown=$((shown+1))
+  done
+
+  if [ $(( TOP + list_rows )) -lt "$n" ]; then
+    buf="${buf} ${C_DIM}   v more below (${n})${C_RST}"$'\e[K\n'
+  else
+    buf="${buf} ${C_DIM}${n} network(s)${C_RST}"$'\e[K\n'
+  fi
+  buf="${buf} ${C_DIM}up/down move  enter join  t try  a try-all  r rescan  s stop  q quit${C_RST}"$'\e[K'
+  buf="${buf}"$'\e[J'
+  printf '%s' "$buf"
+}
+
+# ---------------------------------------------------------------------------
+# terminal raw mode + key input
+# ---------------------------------------------------------------------------
+STTY_SAVE=""
+TUI_ON=0
+tui_setup() {
+  [ -t 0 ] && STTY_SAVE="$(stty -g 2>/dev/null)"
+  stty -echo -icanon min 1 time 0 2>/dev/null || true
+  printf '\e[?1049h\e[?25l\e[H\e[2J'
+  TUI_ON=1
+}
+tui_restore() {
+  [ "$TUI_ON" = 1 ] || return 0
+  printf '\e[?25h\e[?1049l'
+  [ -n "$STTY_SAVE" ] && stty "$STTY_SAVE" 2>/dev/null || stty echo icanon 2>/dev/null || true
+  TUI_ON=0
+}
+
+KEY=""
+_decode() {  # $1 first byte; may read more for escape sequences
+  local k="$1" rest=""
+  case "$k" in
+    $'\e')
+      stty min 0 time 2 2>/dev/null || true
+      IFS= read -rsn2 rest 2>/dev/null
+      stty min 1 time 0 2>/dev/null || true
+      case "$rest" in
+        '[A'|'OA') KEY=UP ;; '[B'|'OB') KEY=DOWN ;;
+        '[C'|'OC') KEY=RIGHT ;; '[D'|'OD') KEY=LEFT ;;
+        *) KEY=ESC ;;
+      esac ;;
+    $'\r'|$'\n') KEY=ENTER ;;
+    q|Q) KEY=QUIT ;;
+    r|R) KEY=RESCAN ;;
+    t|T) KEY=TRY ;;
+    a|A) KEY=TRYALL ;;
+    s|S) KEY=STOP ;;
+    k) KEY=UP ;;
+    j) KEY=DOWN ;;
+    '') KEY=ENTER ;;
+    *) KEY=OTHER ;;
+  esac
+}
+
+TESTING=0
+[ -n "${WIFI_TEST_KEYS:-}" ] && TESTING=1
+
+next_key() {  # blocking; sets KEY
+  if [ "$TESTING" = 1 ]; then
+    KEY="${WIFI_TEST_KEYS%% *}"
+    case "$WIFI_TEST_KEYS" in *" "*) WIFI_TEST_KEYS="${WIFI_TEST_KEYS#* }" ;; *) WIFI_TEST_KEYS="" ;; esac
+    [ -n "$KEY" ] || KEY=QUIT
+    return 0
+  fi
+  local k
+  stty min 1 time 0 2>/dev/null || true
+  IFS= read -rsn1 k 2>/dev/null
+  _decode "$k"
+}
+
+poll_key() {  # non-blocking; sets KEY ("" if none). Returns 0 if a key was read.
+  KEY=""
+  [ "$TESTING" = 1 ] && return 1
+  local k
+  stty min 0 time 0 2>/dev/null || true
+  IFS= read -rsn1 k 2>/dev/null
+  stty min 1 time 0 2>/dev/null || true
+  if [ -n "$k" ]; then _decode "$k"; return 0; fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# phases
+# ---------------------------------------------------------------------------
+SCANFILE=""
+SCAN_PID=""
+LAST_JOINED=""
+
+start_scan() {
+  run_scanner "$IFACE" "$SCANFILE" &
+  SCAN_PID=$!
+}
+
+phase_scan() {
+  PHASE_LABEL="${C_YEL}scanning...${C_RST}"
+  STATUS_LINE="looking for networks -- press any key to start trying what's found"
+  start_scan
+  if [ "$TESTING" = 1 ]; then
+    wait "$SCAN_PID" 2>/dev/null
+    load_scan "$SCANFILE"
+    draw
+    return 0
+  fi
+  while kill -0 "$SCAN_PID" 2>/dev/null; do
+    load_scan "$SCANFILE"
+    STATUS_LINE="found $(count) so far -- press any key to try them now (q to quit)"
+    draw
+    if poll_key; then
+      case "$KEY" in
+        QUIT) kill "$SCAN_PID" 2>/dev/null; wait "$SCAN_PID" 2>/dev/null; return 1 ;;
+        *) kill "$SCAN_PID" 2>/dev/null; wait "$SCAN_PID" 2>/dev/null; break ;;
+      esac
+    fi
+    sleep 0.3
+  done
+  wait "$SCAN_PID" 2>/dev/null
+  load_scan "$SCANFILE"
+  draw
+  return 0
+}
+
+try_one() {  # $1 index -- join, update status, record history
+  local i="$1"
+  local name="${NAMES[$i]}"
+  STAT[i]=3; set_stat "$name" 3
+  PHASE_LABEL="${C_YEL}trying...${C_RST}"
+  STATUS_LINE="trying: $name"
+  draw
+  if join_network "$IFACE" "$name" "$PW"; then
+    STAT[i]=1; set_stat "$name" 1
+    LAST_JOINED="$name"
+    history_add "$name"
+    return 0
+  else
+    STAT[i]=2; set_stat "$name" 2
+    return 1
+  fi
+}
+
+phase_sweep() {  # try networks strongest-first
+  local n i=0 ok=0
+  n="$(count)"
+  PHASE_LABEL="${C_YEL}trying each network...${C_RST}"
+  while [ "$i" -lt "$n" ]; do
+    CURSOR="$i"
+    if [ "${STAT[$i]}" = 0 ]; then
+      if try_one "$i"; then
+        ok=$((ok+1))
+        [ "$TRY_MODE" = first ] && break
+      fi
+    fi
+    if poll_key; then
+      case "$KEY" in STOP|QUIT|ESC) break ;; esac
+    fi
+    i=$((i+1))
+  done
+  return 0
+}
+
+phase_browse() {
+  local bi
+  bi="$(best_success_index)"
+  if [ "$bi" -ge 0 ]; then
+    CURSOR="$bi"
+    # The sweep leaves you on the last (weakest) network it joined; reconnect to
+    # the strongest one that worked so you end up on the best signal -- usually
+    # your own room rather than a far one that happens to share the password.
+    if [ "${NAMES[$bi]}" != "$LAST_JOINED" ]; then try_one "$bi"; fi
+  else
+    CURSOR=0
+  fi
+  while :; do
+    PHASE_LABEL="${C_GRN}ready${C_RST}"
+    local n; n="$(count)"
+    if [ -n "$LAST_JOINED" ]; then
+      STATUS_LINE="connected: ${LAST_JOINED}  --  pick another and press enter if this isn't it"
+    else
+      STATUS_LINE="nothing joined yet -- select a network and press enter to try it"
+    fi
+    draw
+    next_key
+    case "$KEY" in
+      UP)    [ "$CURSOR" -gt 0 ] && CURSOR=$((CURSOR-1)) ;;
+      DOWN)  [ "$CURSOR" -lt $((n-1)) ] && CURSOR=$((CURSOR+1)) ;;
+      ENTER|TRY) [ "$n" -gt 0 ] && try_one "$CURSOR" ;;
+      TRYALL)
+        local j=0
+        while [ "$j" -lt "$n" ]; do
+          [ "${STAT[$j]}" = 0 ] && { CURSOR="$j"; try_one "$j"; }
+          if poll_key; then case "$KEY" in STOP|QUIT|ESC) break ;; esac; fi
+          j=$((j+1))
+        done ;;
+      RESCAN) return 2 ;;
+      QUIT|ESC) return 0 ;;
+      *) : ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# non-interactive mode
+# ---------------------------------------------------------------------------
+run_plain() {
+  echo "using interface: $IFACE"
+  echo "scanning..."
+  run_scanner "$IFACE" "$SCANFILE"
+  load_scan "$SCANFILE"
+  if [ "$REDACTED" = 1 ]; then
+    printf '%s\n' "$SCAN_MSG" >&2
+    return 1
+  fi
+  [ -n "$SCAN_MSG" ] && printf '%s\n' "$SCAN_MSG"
+  local n; n="$(count)"
+  echo "found $n network(s)"
+  local i=0 joined=""
+  while [ "$i" -lt "$n" ]; do
+    local name="${NAMES[$i]}"
+    echo "trying: $name (${RAW[$i]})"
+    if join_network "$IFACE" "$name" "$PW"; then
+      echo "JOINED: $name"
+      history_add "$name"
+      joined="$name"
+      [ "$TRY_MODE" = first ] && break
+    fi
+    i=$((i+1))
+  done
+  if [ -n "$joined" ]; then
+    echo "connected to: $joined"
+    return 0
+  fi
+  echo "No SSID accepted the password."
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+if [ "$DO_LIST_IFACES" = 1 ]; then
+  ifs="$(list_ifaces)"
+  if [ -z "$ifs" ]; then echo "no Wi-Fi interfaces detected" >&2; exit 1; fi
+  printf '%s\n' "$ifs"
+  exit 0
+fi
+
+if [ -z "$PW" ]; then
+  echo "$PROG: a Wi-Fi password is required" >&2
+  usage >&2
+  exit 2
+fi
+
+# resolve interface (pick / prompt if several and none given)
+if [ -z "$IFACE" ]; then
+  ifs="$(list_ifaces)"
+  nif="$(printf '%s\n' "$ifs" | grep -c .)"
+  if [ "$nif" -le 1 ]; then
+    IFACE="$(default_iface)"
+  else
+    # interactive picker when attached to a terminal, else first
+    if [ -t 0 ] && [ -t 1 ] && [ "$WANT_UI" != no ] && [ "$TESTING" != 1 ]; then
+      echo "multiple Wi-Fi interfaces:"
+      ii=1
+      while IFS= read -r one; do echo "  $ii) $one"; ii=$((ii+1)); done <<EOF
+$ifs
+EOF
+      printf 'choose [1]: '
+      read -r pick || pick=1
+      [ -z "$pick" ] && pick=1
+      IFACE="$(printf '%s\n' "$ifs" | sed -n "${pick}p")"
+      [ -z "$IFACE" ] && IFACE="$(printf '%s\n' "$ifs" | head -1)"
+    else
+      IFACE="$(printf '%s\n' "$ifs" | head -1)"
+    fi
+  fi
+fi
+
+# scratch file for scan results
+TMPDIR_BASE="${TMPDIR:-/tmp}"
+SCANFILE="$(mktemp "${TMPDIR_BASE%/}/wifi.XXXXXX" 2>/dev/null)" || SCANFILE="${TMPDIR_BASE%/}/wifi.$$"
+# shellcheck disable=SC2329  # invoked via trap below
+cleanup() {
+  tui_restore
+  rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null
+  [ -n "${SCAN_PID:-}" ] && kill "$SCAN_PID" 2>/dev/null
+}
+trap 'cleanup' EXIT
+trap 'cleanup; exit 130' INT TERM
+
+# decide UI vs plain
+use_ui=0
+if [ "$WANT_UI" = yes ] || [ "$TESTING" = 1 ]; then
+  use_ui=1
+elif [ "$WANT_UI" = auto ] && [ -t 0 ] && [ -t 1 ]; then
+  use_ui=1
+fi
+
+if [ "$use_ui" = 0 ]; then
+  run_plain
+  exit $?
+fi
+
+# interactive
+tui_setup
+while :; do
+  if ! phase_scan; then break; fi
+  if [ "$REDACTED" = 1 ]; then
+    PHASE_LABEL="${C_RED}names hidden${C_RST}"
+    STATUS_LINE="$(printf '%s' "$SCAN_MSG" | tr '\n' ' ')"
+    draw
+    [ "$TESTING" = 1 ] || next_key
+    break
+  fi
+  if [ "$(count)" -eq 0 ]; then
+    PHASE_LABEL="${C_RED}no networks${C_RST}"
+    STATUS_LINE="nothing found. ${SCAN_MSG:-try moving closer, or press r to rescan, q to quit}"
+    draw
+    next_key
+    case "$KEY" in RESCAN) continue ;; *) break ;; esac
+  fi
+  phase_sweep
+  rc=0
+  phase_browse || rc=$?
+  if [ "$rc" = 2 ]; then
+    # rescan: keep statuses (persisted by name), loop
+    continue
+  fi
+  break
+done
+tui_restore
+
+if [ -n "$LAST_JOINED" ]; then
+  echo "connected to: $LAST_JOINED"
+  exit 0
+fi
+echo "not connected."
 exit 1
