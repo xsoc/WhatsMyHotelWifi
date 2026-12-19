@@ -26,9 +26,15 @@ the password so you can connect — or move the cursor and pick a different one.
 ./wifi.sh 'the-password'
 ```
 
+With no password on the command line you are prompted for one (it is not
+echoed), so the password need not appear in your shell history.
+
 An interactive list opens by default (when run in a terminal). Networks appear
 as they are found; each is tried and marked; the cursor lands on the strongest
 one that worked.
+
+For a quick one-shot connect without the list, `wifi.sh -f 'the-password'`
+joins the strongest network that accepts the password and stops.
 
 ### Keys
 
@@ -45,12 +51,16 @@ one that worked.
 ### Options
 
 ```
+-f, --first             just join the strongest network that accepts the
+                        password, without trying the rest (non-interactive
+                        unless --ui is also given); -1 is an alias
+-t, --timeout N         seconds to scan before trying (default 20)
 -i, --interface IFACE   use a specific Wi-Fi interface
--1, --first             stop the first sweep at the first network that works
-    --scan-secs N        seconds to scan before trying (default 20)
-    --no-ui              non-interactive: scan, try strongest-first, print
-    --list-interfaces    list detected Wi-Fi interfaces and exit
--h, --help               show this help
+    --no-ui             non-interactive: scan, try strongest-first, print
+    --ui                force the interactive list
+    --preserve-history  do not roll over old history entries this run
+    --list-interfaces   list detected Wi-Fi interfaces and exit
+-h, --help              show this help
 ```
 
 Without a terminal (in a pipe or a script), or with `--no-ui`, it runs
@@ -83,5 +93,13 @@ none is given, you are asked which to use.
   Location permission. If that happens the tool says so; grant Location access
   to your terminal, or install Swift, which is not subject to it.
 - A local history of networks you have joined is kept only on your machine (it
-  is never transmitted) to mark familiar networks. Set `WIFI_HISTORY_DIR` to
-  move it, or `WIFI_NO_HISTORY=1` to turn it off.
+  is never transmitted) to mark familiar networks. Entries older than 7 days are
+  rolled over automatically; override the window with `WIFI_HISTORY_DAYS`, keep a
+  single run's entries with `--preserve-history`, relocate the file with
+  `WIFI_HISTORY_DIR`, or turn it off with `WIFI_NO_HISTORY=1`. The file is
+  created `0600` in a `0700` directory.
+- The password is handed to the system Wi-Fi tool (`networksetup` on macOS,
+  `nmcli` on Linux), which takes it as a command argument, so it is briefly
+  visible in that process's arguments on your own machine while joining. This is
+  how those tools work; the password is never written to a file or transmitted
+  by this script.

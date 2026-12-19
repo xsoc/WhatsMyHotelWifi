@@ -11,16 +11,19 @@ PROG=${0##*/}
 PW=""
 IFACE=""
 WANT_UI=auto          # auto | yes | no
+UI_EXPLICIT=0         # 1 once --ui/--no-ui is given
 TRY_MODE=all          # all | first
 SCAN_SECS=20
 DO_LIST_IFACES=0
 
 usage() {
   cat <<EOF
-usage: $PROG [options] <wifi-password>
+usage: $PROG [options] [wifi-password]
 
 Scan for Wi-Fi networks and try a known password against them, strongest
 signal first -- for when you have the password but not the network name.
+
+With no password on the command line you are prompted for one (not echoed).
 
 By default it opens an interactive list: networks appear as they are found,
 each is tried and marked with a tick or cross, then the cursor rests on the
@@ -29,10 +32,14 @@ press Enter to (re)join another -- handy when many nearby networks share one
 password (e.g. one per hotel room) and the first success is not your room.
 
 options:
+  -f, --first             just join the strongest network that accepts the
+                          password, without trying the rest (non-interactive
+                          unless --ui is also given); -1 is an alias
+  -t, --timeout N         seconds to scan before trying (default $SCAN_SECS)
   -i, --interface IFACE   use a specific Wi-Fi interface
-  -1, --first             stop the first sweep at the first network that works
-      --scan-secs N       seconds to scan before trying (default $SCAN_SECS)
       --no-ui             non-interactive: scan, try strongest-first, print
+      --ui                force the interactive list
+      --preserve-history  do not roll over old history entries this run
       --list-interfaces   list detected Wi-Fi interfaces and exit
   -h, --help              show this help
 
@@ -42,19 +49,22 @@ interactive keys:
   s / esc           stop the sweep      r   rescan
   q                 quit
 
-history of networks you have joined is kept locally only (never transmitted)
-and marks familiar networks with a star. Set WIFI_HISTORY_DIR to relocate it,
-or WIFI_NO_HISTORY=1 to disable it.
+History of networks you have joined is kept locally only (never transmitted)
+and marks familiar networks with a star. Entries older than ${WIFI_HISTORY_DAYS:-7}
+days are rolled over automatically (override with WIFI_HISTORY_DAYS, keep this
+run with --preserve-history). Set WIFI_HISTORY_DIR to relocate it, or
+WIFI_NO_HISTORY=1 to disable it.
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -i|--interface) shift; IFACE="${1:-}" ;;
-    -1|--first) TRY_MODE=first ;;
-    --scan-secs) shift; SCAN_SECS="${1:-20}" ;;
-    --no-ui) WANT_UI=no ;;
-    --ui) WANT_UI=yes ;;
+    -f|-1|--first) TRY_MODE=first ;;
+    -t|--timeout|--scan-secs) shift; SCAN_SECS="${1:-20}" ;;
+    --no-ui) WANT_UI=no; UI_EXPLICIT=1 ;;
+    --ui) WANT_UI=yes; UI_EXPLICIT=1 ;;
+    --preserve-history) WIFI_HISTORY_PRESERVE=1 ;;
     --list-interfaces) DO_LIST_IFACES=1 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
@@ -67,6 +77,12 @@ done
 
 case "$SCAN_SECS" in ''|*[!0-9]*) SCAN_SECS=20 ;; esac
 [ "$SCAN_SECS" -lt 1 ] && SCAN_SECS=1
+
+# --first means "just connect me": run non-interactively unless the UI was
+# explicitly requested, matching the simple one-shot behaviour people expect.
+if [ "$TRY_MODE" = first ] && [ "$UI_EXPLICIT" = 0 ]; then
+  WANT_UI=no
+fi
 
 OS="$(uname 2>/dev/null || echo unknown)"
 
@@ -82,35 +98,91 @@ else
 fi
 HIST="$HIST_DIR/history.tsv"
 
+# how long join history is kept before it is rolled over (days)
+HIST_DAYS="${WIFI_HISTORY_DAYS:-7}"
+case "$HIST_DAYS" in ''|*[!0-9]*) HIST_DAYS=7 ;; esac
+
+# Drop history entries older than HIST_DAYS (unless preservation is requested).
+# If nothing remains within the window the file is removed entirely.
+prune_history() {
+  [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
+  [ -n "${WIFI_HISTORY_PRESERVE:-}" ] && return 0
+  [ -f "$HIST" ] || return 0
+  local now cutoff tmp
+  now="$(date +%s)"
+  cutoff=$(( now - HIST_DAYS * 86400 ))
+  tmp="$HIST.prune.$$"
+  awk -F'\t' -v c="$cutoff" '$1 ~ /^[0-9]+$/ && $1+0 >= c' "$HIST" > "$tmp" 2>/dev/null \
+    || { rm -f "$tmp" 2>/dev/null; return 0; }
+  if [ -s "$tmp" ]; then
+    mv "$tmp" "$HIST" 2>/dev/null && chmod 600 "$HIST" 2>/dev/null
+  else
+    rm -f "$tmp" "$HIST" 2>/dev/null
+  fi
+  return 0
+}
+
+NOW_TS="$(date +%s)"
+
+# In-memory history: parallel arrays with the latest timestamp per SSID. Loaded
+# once so history_mark (called for every visible row on every redraw) needs no
+# file read or subprocess.
+HNAME=(); HTS=()
+load_history() {
+  HNAME=(); HTS=()
+  [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
+  [ -f "$HIST" ] || return 0
+  local ts name j found
+  while IFS="$(printf '\t')" read -r ts name; do
+    case "$ts" in ''|*[!0-9]*) continue ;; esac
+    [ -n "$name" ] || continue
+    j=0; found=-1
+    while [ "$j" -lt "${#HNAME[@]}" ]; do
+      if [ "${HNAME[$j]}" = "$name" ]; then found="$j"; break; fi
+      j=$((j+1))
+    done
+    if [ "$found" -ge 0 ]; then
+      [ "$ts" -gt "${HTS[$found]}" ] && HTS[found]="$ts"
+    else
+      HNAME+=("$name"); HTS+=("$ts")
+    fi
+  done < "$HIST"
+  return 0
+}
+
 history_add() {   # $1 ssid
   [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
   mkdir -p "$HIST_DIR" 2>/dev/null && chmod 700 "$HIST_DIR" 2>/dev/null
-  printf '%s\t%s\n' "$(date +%s)" "$1" >> "$HIST" 2>/dev/null
+  printf '%s\t%s\n' "$NOW_TS" "$1" >> "$HIST" 2>/dev/null
   chmod 600 "$HIST" 2>/dev/null
+  load_history   # refresh the in-memory copy so the star shows immediately
   return 0
 }
-# sets HMARK (star or empty) and HAGE (human age or empty)
+# sets HMARK (star or empty) and HAGE (human age or empty) from memory
 history_mark() {  # $1 ssid
   HMARK=""; HAGE=""
-  [ -n "${WIFI_NO_HISTORY:-}" ] && return 0
-  [ -f "$HIST" ] || return 0
-  local last
-  last="$(awk -F'\t' -v s="$1" '$2==s{t=$1} END{if(t!="")print t}' "$HIST" 2>/dev/null)"
-  [ -n "$last" ] || return 0
-  HMARK="*"
-  local now d
-  now="$(date +%s)"
-  d=$(( (now - last) / 86400 ))
-  if [ "$d" -le 0 ]; then HAGE="today"; else HAGE="${d}d"; fi
+  local j=0 d
+  while [ "$j" -lt "${#HNAME[@]}" ]; do
+    if [ "${HNAME[$j]}" = "$1" ]; then
+      HMARK="*"
+      d=$(( (NOW_TS - ${HTS[$j]}) / 86400 ))
+      if [ "$d" -le 0 ]; then HAGE="today"; else HAGE="${d}d"; fi
+      return 0
+    fi
+    j=$((j+1))
+  done
   return 0
 }
+
+prune_history   # roll over stale history before we read or write it
+load_history    # read what remains into memory once
 
 # ---------------------------------------------------------------------------
 # interfaces
 # ---------------------------------------------------------------------------
 list_ifaces() {
-  if [ -n "${WIFI_IFACE_CMD:-}" ]; then
-    eval "$WIFI_IFACE_CMD"
+  if [ "${WIFI_TEST:-0}" = 1 ] && [ -n "${WIFI_FAKE_IFACES+x}" ]; then
+    printf '%s\n' "$WIFI_FAKE_IFACES"
   elif [ "$OS" = Darwin ]; then
     networksetup -listallhardwareports 2>/dev/null \
       | awk '/Wi-Fi|AirPort/{getline; if ($2 != "") print $2}'
@@ -295,8 +367,11 @@ scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
 run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
   rm -f "$2" "$2.redacted" "$2.msg" "$2.tmp" 2>/dev/null
   : > "$2"
-  if [ -n "${WIFI_SCAN_CMD:-}" ]; then
-    WIFI_IFACE="$1" WIFI_OUT="$2" eval "$WIFI_SCAN_CMD"
+  # Test hook (data only, no code): supply a canned scan file and sentinels.
+  if [ "${WIFI_TEST:-0}" = 1 ]; then
+    [ -n "${WIFI_FAKE_SCAN:-}" ] && cat "$WIFI_FAKE_SCAN" > "$2" 2>/dev/null
+    [ -n "${WIFI_FAKE_REDACTED:-}" ] && printf '%s\n' "$WIFI_FAKE_REDACTED" > "$2.redacted"
+    [ -n "${WIFI_FAKE_MSG:-}" ] && printf '%s\n' "$WIFI_FAKE_MSG" > "$2.msg"
     return 0
   fi
   if [ "$OS" = Darwin ]; then
@@ -319,8 +394,9 @@ run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
 # joining -- returns 0 on success
 # ---------------------------------------------------------------------------
 join_network() {  # $1 iface $2 ssid $3 pw
-  if [ -n "${WIFI_JOIN_CMD:-}" ]; then
-    WIFI_IFACE="$1" WIFI_SSID="$2" WIFI_PW="$3" eval "$WIFI_JOIN_CMD"
+  # Test hook (data only, no code): $2 "succeeds" if listed in WIFI_FAKE_GOOD.
+  if [ "${WIFI_TEST:-0}" = 1 ]; then
+    printf '%s\n' "${WIFI_FAKE_GOOD:-}" | grep -qxF -- "$2"
     return $?
   fi
   if [ "$OS" = Darwin ]; then
@@ -361,6 +437,25 @@ set_stat() {  # $1 name $2 val
   SNAME+=("$1"); SVAL+=("$2")
 }
 
+# Replace control characters with '?'. SSIDs are attacker-controllable, so a
+# network named with terminal escape sequences could otherwise corrupt or spoof
+# the display when the list is drawn. Pure bash (sets SAFE), as it runs while
+# the list is rebuilt. Fail closed: a sanitised name won't join a real network
+# that genuinely contains control bytes, but such a name is hostile or corrupt.
+SAFE=""
+safe_text() {  # $1 -> sets SAFE to a display-safe copy
+  local s="$1" out="" c i=0 n=${#1}
+  while [ "$i" -lt "$n" ]; do
+    c="${s:$i:1}"
+    case "$c" in
+      [[:cntrl:]]) out="$out?" ;;
+      *) out="$out$c" ;;
+    esac
+    i=$((i+1))
+  done
+  SAFE="$out"
+}
+
 SCAN_MSG=""
 REDACTED=0
 load_scan() {  # $1 scanfile  -> rebuild NAMES/QUAL/RAW/STAT from file
@@ -376,6 +471,7 @@ load_scan() {  # $1 scanfile  -> rebuild NAMES/QUAL/RAW/STAT from file
   while IFS="$tabc" read -r q raw ssid; do
     [ -n "${ssid:-}" ] || continue
     case "$q" in ''|*[!0-9-]*) q=-1 ;; esac
+    safe_text "$ssid"; ssid="$SAFE"   # neutralise control bytes before use
     NAMES+=("$ssid"); QUAL+=("$q"); RAW+=("$raw"); STAT+=("$(stat_of "$ssid")")
   done < <(sort -t "$tabc" -k1,1nr -k3 "$1" 2>/dev/null | awk -F "$tabc" '!seen[$3]++')
 }
@@ -552,7 +648,7 @@ _decode() {  # $1 first byte; may read more for escape sequences
 }
 
 TESTING=0
-[ -n "${WIFI_TEST_KEYS:-}" ] && TESTING=1
+[ "${WIFI_TEST:-0}" = 1 ] && [ -n "${WIFI_TEST_KEYS:-}" ] && TESTING=1
 
 next_key() {  # blocking; sets KEY
   if [ "$TESTING" = 1 ]; then
@@ -742,9 +838,17 @@ if [ "$DO_LIST_IFACES" = 1 ]; then
 fi
 
 if [ -z "$PW" ]; then
-  echo "$PROG: a Wi-Fi password is required" >&2
-  usage >&2
-  exit 2
+  # Prompt (without echoing) when attached to a terminal; otherwise it's an error.
+  if [ -t 0 ] && [ -t 1 ] && [ "$TESTING" != 1 ] && [ "${WIFI_TEST:-0}" != 1 ]; then
+    printf 'Wi-Fi password: ' >&2
+    IFS= read -rs PW 2>/dev/null || PW=""
+    printf '\n' >&2
+  fi
+  if [ -z "$PW" ]; then
+    echo "$PROG: a Wi-Fi password is required" >&2
+    usage >&2
+    exit 2
+  fi
 fi
 
 # resolve interface (pick / prompt if several and none given)
@@ -755,7 +859,7 @@ if [ -z "$IFACE" ]; then
     IFACE="$(default_iface)"
   else
     # interactive picker when attached to a terminal, else first
-    if [ -t 0 ] && [ -t 1 ] && [ "$WANT_UI" != no ] && [ "$TESTING" != 1 ]; then
+    if [ -t 0 ] && [ -t 1 ] && [ "$WANT_UI" != no ] && [ "$TESTING" != 1 ] && [ "${WIFI_TEST:-0}" != 1 ]; then
       echo "multiple Wi-Fi interfaces:"
       ii=1
       while IFS= read -r one; do echo "  $ii) $one"; ii=$((ii+1)); done <<EOF
@@ -775,14 +879,10 @@ fi
 # scratch file for scan results
 TMPDIR_BASE="${TMPDIR:-/tmp}"
 SCANFILE="$(mktemp "${TMPDIR_BASE%/}/wifi.XXXXXX" 2>/dev/null)" || SCANFILE="${TMPDIR_BASE%/}/wifi.$$"
-# shellcheck disable=SC2329  # invoked via trap below
-cleanup() {
-  tui_restore
-  rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null
-  [ -n "${SCAN_PID:-}" ] && kill "$SCAN_PID" 2>/dev/null
-}
-trap 'cleanup' EXIT
-trap 'cleanup; exit 130' INT TERM
+# Clean up on any exit: restore the terminal, remove scratch files and stop the
+# background scanner. INT/TERM just exit, which runs this same EXIT trap.
+trap 'tui_restore; rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null; [ -n "${SCAN_PID:-}" ] && kill "$SCAN_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM
 
 # decide UI vs plain
 use_ui=0
