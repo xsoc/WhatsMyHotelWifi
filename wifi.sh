@@ -47,7 +47,7 @@ options:
                           unless --ui is also given); -1 is an alias
   -t, --timeout N         cap scanning at N seconds; it stops early once no new
                           networks appear (default 20; the list view scans up to
-                          45 unless -t is given, since macOS reveals networks in
+                          30 unless -t is given, since macOS reveals networks in
                           ~10s steps)
   -i, --interface IFACE   use a specific Wi-Fi interface
       --no-ui             non-interactive: scan, try strongest-first, print
@@ -721,7 +721,7 @@ phase_scan() {
   STATUS_LINE="looking for networks -- press any key to start trying what's found"
   # The list view is thorough: scan until discovery settles, up to a generous
   # ceiling (crowded hotels keep revealing rooms for a while). -t overrides it.
-  if [ "$T_EXPLICIT" = 1 ]; then SCAN_ROUNDS="$SCAN_SECS"; else SCAN_ROUNDS=45; fi
+  if [ "$T_EXPLICIT" = 1 ]; then SCAN_ROUNDS="$SCAN_SECS"; else SCAN_ROUNDS=30; fi
   start_scan
   if [ "$TESTING" = 1 ]; then
     wait "$SCAN_PID" 2>/dev/null
