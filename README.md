@@ -13,10 +13,10 @@ the password so you can connect — or move the cursor and pick a different one.
  WhatsMyHotelWifi   iface:en0  ready
  connected: HotelRoom-19  --  pick another and press enter if this isn't it
    st  signal     bars  SSID
->  v  -52 dBm    ####- HotelRoom-19 *(today)
-   v  -58 dBm    ####- HotelRoom-09
-   v  -61 dBm    ####- HotelRoom-13
-   x  -75 dBm    ##--- CoffeeBar Free
+>  ✓  -52 dBm    ▂▃▅▆▁ HotelRoom-19 *(today)
+   ✓  -58 dBm    ▂▃▅▆▁ HotelRoom-09
+   ✓  -61 dBm    ▂▃▅▆▁ HotelRoom-13
+   ✗  -75 dBm    ▂▃▁▁▁ CoffeeBar Free
    ...
 ```
 
