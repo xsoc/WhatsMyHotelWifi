@@ -81,7 +81,13 @@ run "TUI all fail"         1  "WIFI_FAKE_GOOD=__none__"             "WIFI_TEST_K
 run "redacted scan"        1  "WIFI_FAKE_SCAN=" "WIFI_FAKE_REDACTED=1" "WIFI_FAKE_GOOD=__none__" "WIFI_TEST_KEYS=QUIT" -- pw
 
 # --- ordering: strongest signal first, from an unsorted scan ----------------
-run "strongest-first order" 0 "WIFI_FAKE_GOOD=AAA" "WIFI_TEST_KEYS=QUIT" -- pw
+run "strongest-first order" 0 "NO_COLOR=" "WIFI_FAKE_GOOD=AAA" "WIFI_TEST_KEYS=QUIT" -- pw
+# Check the selected row without ANSI resets inside the meter, and a dim baseline.
+if [[ "$LAST_OUT" == *"▂▃▅▆▁ AAA"* && "$LAST_OUT" == *$'▂▃▅\e[2m▁▁\e[0m BBB'* ]]; then
+  ok "signal meters render on selected and unselected rows"
+else
+  bad "missing or incorrectly styled signal meter"
+fi
 order="$(printf '%s\n' "$LAST_OUT" \
   | sed $'s/\x1b\\[[0-9;?]*[A-Za-z]//g' \
   | grep -oE 'AAA|BBB|CCC' | awk '!seen[$0]++' | paste -sd, -)"

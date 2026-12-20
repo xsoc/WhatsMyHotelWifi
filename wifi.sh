@@ -536,7 +536,7 @@ bars() {  # $1 quality [$2 plain] -> 5-cell signal meter, rising like a phone's
   while [ "$i" -lt "$lvl" ]; do out="$out${cell[$i]}"; i=$((i+1)); done
   if [ "$i" -lt 5 ]; then
     out="$out$dim"
-    while [ "$i" -lt 5 ]; do out="$out▁"; i=$((i+1)); done
+    while [ "$i" -lt 5 ]; do out="${out}▁"; i=$((i+1)); done
     out="$out$rst"
   fi
   printf '%s' "$out"
