@@ -125,3 +125,8 @@ This runs `bash -n`, `shellcheck` (when installed), and the behavioural tests in
 `tests/run.sh`. The tests drive the script through built-in `WIFI_TEST=1` hooks
 that feed fake scan results, so they never touch Wi-Fi hardware or join a
 network.
+
+## License
+
+Released into the public domain under the [Unlicense](LICENSE). Do whatever you
+want with it.
