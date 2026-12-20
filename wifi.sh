@@ -523,16 +523,22 @@ term_size() {  # sets TROWS TCOLS
   [ "$TCOLS" -lt 24 ] && TCOLS=80
 }
 
-bars() {  # $1 quality -> 5-cell bar
-  local q="$1" lvl i out=""
+bars() {  # $1 quality [$2 plain] -> 5-cell signal meter, rising like a phone's
+  # Lit cells climb in height; unlit cells are a low baseline, dimmed when
+  # colours are on. Pass "plain" for a copy with no colour codes (cursor row).
+  local q="$1" plain="${2:-}" lvl i out="" dim="$C_DIM" rst="$C_RST"
+  local -a cell=("▂" "▃" "▅" "▆" "█")
+  [ "$plain" = plain ] && { dim=""; rst=""; }
   case "$q" in ''|*[!0-9-]*) q=-1 ;; esac
-  if [ "$q" -lt 0 ]; then printf '%s' "·····"; return; fi
+  if [ "$q" -lt 0 ]; then printf '%s' "${dim}·····${rst}"; return; fi
   lvl=$(( q * 5 / 100 )); [ "$lvl" -gt 5 ] && lvl=5
   i=0
-  while [ "$i" -lt 5 ]; do
-    if [ "$i" -lt "$lvl" ]; then out="$out#"; else out="$out-"; fi
-    i=$((i+1))
-  done
+  while [ "$i" -lt "$lvl" ]; do out="$out${cell[$i]}"; i=$((i+1)); done
+  if [ "$i" -lt 5 ]; then
+    out="$out$dim"
+    while [ "$i" -lt 5 ]; do out="${out}▁"; i=$((i+1)); done
+    out="$out$rst"
+  fi
   printf '%s' "$out"
 }
 
@@ -575,9 +581,9 @@ draw() {
     [ -n "$HMARK" ] && tail=" ${C_YEL}${HMARK}${C_RST}${C_DIM}(${HAGE})${C_RST}"
 
     case "$st" in
-      1) glyph="${C_GRN}v${C_RST}" ;;
-      2) glyph="${C_RED}x${C_RST}" ;;
-      3) glyph="${C_YEL}o${C_RST}" ;;
+      1) glyph="${C_GRN}✓${C_RST}" ;;
+      2) glyph="${C_RED}✗${C_RST}" ;;
+      3) glyph="${C_YEL}…${C_RST}" ;;
       *) glyph=" " ;;
     esac
 
@@ -591,8 +597,8 @@ draw() {
       # '>' caret makes the cursor visible even with colors off; inverse adds
       # emphasis when colors are on. Plain glyph avoids nested color codes.
       local pg row
-      case "$st" in 1) pg="v" ;; 2) pg="x" ;; 3) pg="o" ;; *) pg=" " ;; esac
-      row="$(printf '> %s  %-10s %-5s %s' "$pg" "$sig" "$bar" "$shortname")"
+      case "$st" in 1) pg="✓" ;; 2) pg="✗" ;; 3) pg="…" ;; *) pg=" " ;; esac
+      row="$(printf '> %s  %-10s %-5s %s' "$pg" "$sig" "$(bars "$q" plain)" "$shortname")"
       buf="${buf}${C_INV}${row}${tail}${C_RST}"$'\e[K\n'
     else
       local row
