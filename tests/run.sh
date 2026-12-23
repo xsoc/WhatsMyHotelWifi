@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioural tests for wifi.sh.
 #
-# These run entirely against the WIFI_TEST=1 data-only hooks built into
+# Entry-point tests use the WIFI_TEST=1 data-only hooks built into
 # wifi.sh: no Wi-Fi hardware is touched and no network is ever joined or left.
 # The hooks only feed fake scan results and decide which fake SSIDs "accept"
 # the password, so the script's own logic (ordering, sweep, history, the TUI
@@ -79,6 +79,109 @@ run "TUI all fail"         1  "WIFI_FAKE_GOOD=__none__"             "WIFI_TEST_K
 
 # --- redacted SSIDs (no Location permission) --------------------------------
 run "redacted scan"        1  "WIFI_FAKE_SCAN=" "WIFI_FAKE_REDACTED=1" "WIFI_FAKE_GOOD=__none__" "WIFI_TEST_KEYS=QUIT" -- pw
+
+private_file() {
+  [ "$(LC_ALL=C ls -ld "$1" | cut -c1-10)" = "-rw-------" ]
+}
+
+# Exercise real parsers in a subshell with fake commands and a two-round clock.
+# Extract only the functions so no startup, interface or join code can run.
+(
+  umask 022
+  sed -n '/^scan_macos_sysprofile()/,/^run_scanner()/p; /^run_scanner()/,/^}/ { /^run_scanner()/!p; }' "$WIFI" > "$work/backends.sh"
+  source "$work/backends.sh"
+  mv() { private_file "$1" && command mv "$@"; }
+  SCAN_ROUNDS=2
+  round=0
+  date() { echo "$round"; }
+  sleep() { round=$((round + 1)); }
+  nmcli() {
+    [ "$1" = -t ] || return 0
+    if [ "$round" = 0 ]; then
+      printf '30:AAA\n70:BBB\n'
+    else
+      printf '90:AAA\n50:CCC\n'
+    fi
+  }
+  iw() {
+    printf 'BSS a\n signal: -85\n SSID: AAA\nBSS b\n signal: -65\n SSID: BBB\n'
+    printf 'BSS c\n signal: -55\n SSID: AAA\nBSS d\n signal: -75\n SSID: CCC\n'
+  }
+  scan_linux_nmcli fake "$work/nmcli"
+  umask 022
+  scan_linux_iw fake "$work/iw"
+)
+for backend in nmcli iw; do
+  rows="$(cut -f1,3 "$work/$backend" | tr '\t' ' ')"
+  if [ "$rows" = $'30 AAA\n70 BBB\n90 AAA\n50 CCC' ] && [ ! -e "$work/$backend.tmp" ]; then
+    ok "$backend publishes all raw observations"
+  else
+    bad "$backend snapshot was '$rows'"
+  fi
+done
+run "strongest per SSID" 1 "WIFI_FAKE_SCAN=$work/nmcli" "WIFI_FAKE_GOOD=__none__" -- --no-ui pw
+if [ "$(grep '^trying:' "$out")" = $'trying: AAA (90%)\ntrying: BBB (70%)\ntrying: CCC (50%)' ]; then
+  ok "one row per SSID in descending strength across rounds"
+else
+  bad "unexpected list: $LAST_OUT"
+fi
+
+# Partial producer output must never be published, even if awk exits zero.
+(
+  source "$work/backends.sh"
+  umask 022
+  SCAN_ROUNDS=2
+  round=0
+  date() { echo "$round"; }
+  sleep() { round=$((round + 1)); }
+  nmcli() {
+    [ "$1" = -t ] || return 0
+    if [ "$round" = 0 ]; then printf '70:BBB\n'; return 0; fi
+    printf '90:partial\n'
+    return 1
+  }
+  iw() { printf 'BSS a\n signal: -55\n SSID: partial\n'; return 1; }
+  printf '70\t70%%\tBBB\n' > "$work/expected"
+  cp "$work/expected" "$work/bad-iw"
+  scan_linux_iw fake "$work/bad-iw" && exit 1
+  cmp "$work/expected" "$work/bad-iw" || exit 1
+  scan_linux_nmcli fake "$work/bad-nmcli" && exit 1
+  cmp "$work/expected" "$work/bad-nmcli" || exit 1
+  # The other half of the pipeline can fail after writing, too.
+  iw() { echo 'BSS a'; }
+  awk() { cat; return 1; }
+  scan_linux_iw fake "$work/bad-iw" && exit 1
+  cmp "$work/expected" "$work/bad-iw"
+) && ok "failed producers and filters preserve complete snapshots" || bad "partial scan published"
+
+(
+  source "$work/backends.sh"
+  # Exercise the shell writer without running system_profiler or JXA.
+  system_profiler() { echo '{}'; }
+  osascript() { cat >/dev/null; printf 'signal\n90\t-55 dBm\tAAA\n'; }
+  umask 022
+  mv() { private_file "$1" && command mv "$@"; }
+  scan_macos_sysprofile fake "$work/profile" || exit 1
+  private_file "$work/profile" || exit 1
+  umask 022
+  TMPDIR="$work"
+  sed -n '/^TMPDIR_BASE=/,/^SCANFILE=/p' "$WIFI" > "$work/scratch.sh"
+  source "$work/scratch.sh" || exit 1
+  [ "$(LC_ALL=C ls -ld "$SCAN_DIR" | cut -c1-10)" = "drwx------" ] || exit 1
+  WIFI_TEST=1 WIFI_FAKE_SCAN="$scan" WIFI_FAKE_MSG=test WIFI_FAKE_REDACTED=test \
+    run_scanner fake "$SCANFILE" || exit 1
+  for file in "$SCANFILE" "$SCANFILE.msg" "$SCANFILE.redacted" "$work/nmcli" "$work/iw"; do
+    private_file "$file" || exit 1
+  done
+) && ok "private scan files with umask 022" || bad "scan file permissions"
+
+run "no insecure scratch fallback" 1 "TMPDIR=$work/absent" "WIFI_FAKE_GOOD=AAA" -- --no-ui pw
+
+if [[ "$LAST_OUT" == *"could not create private scan directory"* ]]; then
+  ok "scratch creation fails closed"
+else
+  bad "missing private scratch error"
+fi
 
 # --- ordering: strongest signal first, from an unsorted scan ----------------
 run "strongest-first order" 0 "NO_COLOR=" "WIFI_FAKE_GOOD=AAA" "WIFI_TEST_KEYS=QUIT" -- pw

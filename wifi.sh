@@ -217,8 +217,9 @@ default_iface() {
 
 # ---------------------------------------------------------------------------
 # scanning -- a backend WRITES "quality<TAB>raw<TAB>ssid" lines to a file,
-# deduped by ssid and sorted strongest-first, refreshing it as it goes.
+# refreshing it as it goes. load_scan orders and deduplicates each snapshot.
 # quality is 0..100 (higher better); -1 means unknown. ssid has no tab/newline.
+# Backends run in the scanner subprocess, so the private umask stays local.
 # A backend may create "$outfile.redacted" to signal hidden names, or
 # "$outfile.msg" with a one-line note to show the user.
 # ---------------------------------------------------------------------------
@@ -228,6 +229,7 @@ if [ "$OS" = Darwin ] && xcode-select -p >/dev/null 2>&1 && xcrun --find swift >
 fi
 
 scan_macos_swift() {  # $1 iface (CoreWLAN uses system default) $2 outfile
+  umask 077
   /usr/bin/swift - "$2" "$SCAN_ROUNDS" <<'SWIFT' 2>/dev/null
 import CoreWLAN
 import Foundation
@@ -241,16 +243,18 @@ func clean(_ s: String) -> String {
           .replacingOccurrences(of: "\r", with: " ")
 }
 func flush() {
-  var rows = [(Int, String)]()
+  var rows = [String]()
   for (s, r) in best {
     let q = (r == 0) ? -1 : max(0, min(100, 2 * (r + 100)))
-    rows.append((q, "\(q)\t\(r == 0 ? "?" : "\(r) dBm")\t\(s)"))
+    rows.append("\(q)\t\(r == 0 ? "?" : "\(r) dBm")\t\(s)")
   }
-  rows.sort { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
-  let body = rows.map { $0.1 }.joined(separator: "\n")
+  let body = rows.joined(separator: "\n")
   let tmp = out + ".tmp"
-  try? (body + (body.isEmpty ? "" : "\n")).write(toFile: tmp, atomically: true, encoding: .utf8)
-  rename(tmp, out)
+  let data = Data((body + (body.isEmpty ? "" : "\n")).utf8)
+  do {
+    try data.write(to: URL(fileURLWithPath: tmp), options: .withoutOverwriting)
+    guard rename(tmp, out) == 0 else { exit(1) }
+  } catch { exit(1) }
 }
 for _ in 0..<rounds {
   if let nets = try? iface.scanForNetworks(withName: nil) {
@@ -274,14 +278,16 @@ SWIFT
 }
 
 scan_macos_sysprofile() {  # $1 iface $2 outfile  (one-shot)
-  local report status
-  report="$(PROFILE="$(system_profiler -json SPAirPortDataType 2>/dev/null)" \
+  umask 077
+  local profile report status
+  profile="$(system_profiler -json SPAirPortDataType 2>/dev/null)" || profile=""
+  report="$(PROFILE="$profile" \
     osascript -l JavaScript 2>/dev/null <<'JS'
 function run() {
   var env = $.NSProcessInfo.processInfo.environment
   var raw = ObjC.unwrap(env.objectForKey("PROFILE"))
   var root; try { root = JSON.parse(raw) } catch (e) { return "error" }
-  var best = {}, order = [], hidden = 0, signals = 0
+  var lines = [], hidden = 0, signals = 0
   function clean(s){ return String(s).replace(/[\t\r\n]/g, " ") }
   ;(root.SPAirPortDataType || []).forEach(function (blk) {
     ;(blk.spairport_airport_interfaces || []).forEach(function (i) {
@@ -295,22 +301,17 @@ function run() {
         if (name === "") return
         var rssi = parseInt(n.spairport_signal_noise, 10)   // "-50 dBm / -90 dBm"
         if (!(rssi < 0)) rssi = 0; else signals++
-        if (!(name in best)) { best[name] = rssi; order.push(name) }
-        else if (rssi < 0 && (best[name] === 0 || rssi > best[name])) best[name] = rssi
+        var q = rssi < 0 ? Math.max(0, Math.min(100, 2 * (rssi + 100))) : -1
+        lines.push(q + "\t" + (rssi < 0 ? rssi + " dBm" : "?") + "\t" + name)
       })
     })
   })
-  if (order.length === 0) return hidden ? "redacted" : "none"
-  var lines = [signals ? "sorted" : "unsorted"]
-  order.forEach(function (name) {
-    var r = best[name]
-    var q = (r < 0) ? Math.max(0, Math.min(100, 2 * (r + 100))) : -1
-    lines.push(q + "\t" + (r < 0 ? (r + " dBm") : "?") + "\t" + name)
-  })
+  if (!lines.length) return hidden ? "redacted" : "none"
+  lines.unshift(signals ? "signal" : "unsorted")
   return lines.join("\n")
 }
 JS
-)"
+)" || report=error
   status="${report%%$'\n'*}"
   case "$status" in
     redacted)
@@ -318,23 +319,25 @@ JS
       printf 'macOS hid the network names (<redacted>). Grant Location access to your\nterminal (System Settings > Privacy & Security > Location Services), or install\nSwift with: xcode-select --install\n' > "$2.redacted"
       return 0 ;;
     none)       : > "$2"; return 0 ;;
-    error|'')   : > "$2"; printf 'could not read the Wi-Fi scan from system_profiler\n' > "$2.msg"; return 0 ;;
+    error|'')   printf 'could not read the Wi-Fi scan from system_profiler\n' > "$2.msg"; return 1 ;;
     unsorted)   printf 'no signal strength reported; order is approximate\n' > "$2.msg" ;;
-    sorted)     : ;;
+    signal)     : ;;
   esac
-  printf '%s\n' "$report" | sed 1d \
-    | sort -t "$(printf '\t')" -k1,1nr -k3 \
-    | awk -F "$(printf '\t')" '!seen[$3]++' > "$2"
+  printf '%s\n' "$report" | sed 1d > "$2.tmp"
+  if (( PIPESTATUS[0] || PIPESTATUS[1] )); then rm -f "$2.tmp"; return 1; fi
+  mv "$2.tmp" "$2"
 }
 
 scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
-  local endt tabc
-  tabc="$(printf '\t')"
+  umask 077
+  local endt
   endt=$(( $(date +%s) + SCAN_ROUNDS ))
-  : > "$2"
+  : >> "$2" || return 1
   while [ "$(date +%s)" -lt "$endt" ]; do
     { nmcli dev wifi rescan ifname "$1" >/dev/null 2>&1 \
       || nmcli dev wifi rescan >/dev/null 2>&1; } || true
+    # Keep earlier observations until this scan ends, publishing whole rounds.
+    cat "$2" > "$2.tmp" || return 1
     nmcli -t -e yes -f SIGNAL,SSID dev wifi list ifname "$1" 2>/dev/null \
       | awk '{
           i = index($0, ":"); if (i == 0) next
@@ -344,10 +347,9 @@ scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
           gsub(/[\t\r\n]/, " ", ssid)
           if (ssid == "") next
           print sig "\t" sig "%\t" ssid
-        }' \
-      | sort -t "$tabc" -k1,1nr -k3 \
-      | awk -F "$tabc" '!seen[$3]++' > "$2.tmp" 2>/dev/null
-    mv "$2.tmp" "$2" 2>/dev/null
+        }' >> "$2.tmp"
+    if (( PIPESTATUS[0] || PIPESTATUS[1] )); then rm -f "$2.tmp"; return 1; fi
+    mv "$2.tmp" "$2" || return 1
     sleep 1
   done
   if [ ! -s "$2" ]; then
@@ -356,7 +358,7 @@ scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
 }
 
 scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
-  local tabc; tabc="$(printf '\t')"
+  umask 077
   iw dev "$1" scan 2>/dev/null | awk '
     /^BSS / { if (ssid != "") emit(); sig = ""; ssid = "" }
     /signal:/ { sig = $2 }
@@ -369,15 +371,16 @@ scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
       if (r < 0) { q = int(2 * (r + 100)); if (q < 0) q = 0; if (q > 100) q = 100 }
       else { q = -1 }
       print q "\t" (r < 0 ? r " dBm" : "?") "\t" ssid
-    }' \
-    | sort -t "$tabc" -k1,1nr -k3 \
-    | awk -F "$tabc" '!seen[$3]++' > "$2" 2>/dev/null
+    }' > "$2.tmp"
+  if (( PIPESTATUS[0] || PIPESTATUS[1] )); then rm -f "$2.tmp"; return 1; fi
+  mv "$2.tmp" "$2" || return 1
   if [ ! -s "$2" ]; then
     printf 'no networks via iw (try running as root, or install nmcli)\n' > "$2.msg"
   fi
 }
 
 run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
+  umask 077
   rm -f "$2" "$2.redacted" "$2.msg" "$2.tmp" 2>/dev/null
   : > "$2"
   # Test hook (data only, no code): supply a canned scan file and sentinels.
@@ -400,7 +403,6 @@ run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
   else
     printf 'no supported scanner found (need nmcli or iw on Linux)\n' > "$2.msg"
   fi
-  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -945,10 +947,17 @@ fi
 
 # scratch file for scan results
 TMPDIR_BASE="${TMPDIR:-/tmp}"
-SCANFILE="$(mktemp "${TMPDIR_BASE%/}/wifi.XXXXXX" 2>/dev/null)" || SCANFILE="${TMPDIR_BASE%/}/wifi.$$"
-# Clean up on any exit: restore the terminal, remove scratch files and stop the
-# background scanner. INT/TERM just exit, which runs this same EXIT trap.
-trap 'tui_restore; rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg" 2>/dev/null; [ -n "${SCAN_PID:-}" ] && { kill -TERM "-$SCAN_PID" 2>/dev/null || kill "$SCAN_PID" 2>/dev/null; }' EXIT
+SCAN_DIR="$(umask 077; mktemp -d "${TMPDIR_BASE%/}/wifi.XXXXXX" 2>/dev/null)" || {
+  printf 'could not create private scan directory\n' >&2
+  exit 1
+}
+SCANFILE="$SCAN_DIR/scan"
+trap '
+  tui_restore
+  stop_scan
+  rm -f "$SCANFILE" "$SCANFILE.tmp" "$SCANFILE.redacted" "$SCANFILE.msg"
+  rmdir "$SCAN_DIR"
+' EXIT
 trap 'exit 130' INT TERM
 
 # decide UI vs plain
