@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioural tests for wifi.sh.
 #
-# These run entirely against the WIFI_TEST=1 data-only hooks built into
+# Entry-point tests use the WIFI_TEST=1 data-only hooks built into
 # wifi.sh: no Wi-Fi hardware is touched and no network is ever joined or left.
 # The hooks only feed fake scan results and decide which fake SSIDs "accept"
 # the password, so the script's own logic (ordering, sweep, history, the TUI
@@ -79,6 +79,45 @@ run "TUI all fail"         1  "WIFI_FAKE_GOOD=__none__"             "WIFI_TEST_K
 
 # --- redacted SSIDs (no Location permission) --------------------------------
 run "redacted scan"        1  "WIFI_FAKE_SCAN=" "WIFI_FAKE_REDACTED=1" "WIFI_FAKE_GOOD=__none__" "WIFI_TEST_KEYS=QUIT" -- pw
+
+# Exercise real parsers in a subshell with fake commands and a two-round clock.
+# Extract only the functions so no startup, interface or join code can run.
+(
+  sed -n '/^scan_linux_nmcli()/,/^}/p; /^scan_linux_iw()/,/^}/p' "$WIFI" > "$work/backends.sh"
+  source "$work/backends.sh"
+  SCAN_ROUNDS=2
+  round=0
+  date() { echo "$round"; }
+  sleep() { round=$((round + 1)); }
+  nmcli() {
+    [ "$1" = -t ] || return 0
+    if [ "$round" = 0 ]; then
+      printf '30:AAA\n70:BBB\n'
+    else
+      printf '90:AAA\n50:CCC\n'
+    fi
+  }
+  iw() {
+    printf 'BSS a\n signal: -85\n SSID: AAA\nBSS b\n signal: -65\n SSID: BBB\n'
+    printf 'BSS c\n signal: -55\n SSID: AAA\nBSS d\n signal: -75\n SSID: CCC\n'
+  }
+  scan_linux_nmcli fake "$work/nmcli"
+  scan_linux_iw fake "$work/iw"
+)
+for backend in nmcli iw; do
+  rows="$(cut -f1,3 "$work/$backend" | tr '\t' ' ')"
+  if [ "$rows" = $'30 AAA\n70 BBB\n90 AAA\n50 CCC' ] && [ ! -e "$work/$backend.tmp" ]; then
+    ok "$backend publishes all raw observations"
+  else
+    bad "$backend snapshot was '$rows'"
+  fi
+done
+run "strongest per SSID" 1 "WIFI_FAKE_SCAN=$work/nmcli" "WIFI_FAKE_GOOD=__none__" -- --no-ui pw
+if [ "$(grep '^trying:' "$out")" = $'trying: AAA (90%)\ntrying: BBB (70%)\ntrying: CCC (50%)' ]; then
+  ok "one row per SSID in descending strength across rounds"
+else
+  bad "unexpected list: $LAST_OUT"
+fi
 
 # --- ordering: strongest signal first, from an unsorted scan ----------------
 run "strongest-first order" 0 "NO_COLOR=" "WIFI_FAKE_GOOD=AAA" "WIFI_TEST_KEYS=QUIT" -- pw

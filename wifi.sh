@@ -217,7 +217,7 @@ default_iface() {
 
 # ---------------------------------------------------------------------------
 # scanning -- a backend WRITES "quality<TAB>raw<TAB>ssid" lines to a file,
-# deduped by ssid and sorted strongest-first, refreshing it as it goes.
+# refreshing it as it goes. load_scan orders and deduplicates each snapshot.
 # quality is 0..100 (higher better); -1 means unknown. ssid has no tab/newline.
 # A backend may create "$outfile.redacted" to signal hidden names, or
 # "$outfile.msg" with a one-line note to show the user.
@@ -241,13 +241,12 @@ func clean(_ s: String) -> String {
           .replacingOccurrences(of: "\r", with: " ")
 }
 func flush() {
-  var rows = [(Int, String)]()
+  var rows = [String]()
   for (s, r) in best {
     let q = (r == 0) ? -1 : max(0, min(100, 2 * (r + 100)))
-    rows.append((q, "\(q)\t\(r == 0 ? "?" : "\(r) dBm")\t\(s)"))
+    rows.append("\(q)\t\(r == 0 ? "?" : "\(r) dBm")\t\(s)")
   }
-  rows.sort { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
-  let body = rows.map { $0.1 }.joined(separator: "\n")
+  let body = rows.joined(separator: "\n")
   let tmp = out + ".tmp"
   try? (body + (body.isEmpty ? "" : "\n")).write(toFile: tmp, atomically: true, encoding: .utf8)
   rename(tmp, out)
@@ -281,7 +280,7 @@ function run() {
   var env = $.NSProcessInfo.processInfo.environment
   var raw = ObjC.unwrap(env.objectForKey("PROFILE"))
   var root; try { root = JSON.parse(raw) } catch (e) { return "error" }
-  var best = {}, order = [], hidden = 0, signals = 0
+  var lines = [], hidden = 0, signals = 0
   function clean(s){ return String(s).replace(/[\t\r\n]/g, " ") }
   ;(root.SPAirPortDataType || []).forEach(function (blk) {
     ;(blk.spairport_airport_interfaces || []).forEach(function (i) {
@@ -295,18 +294,13 @@ function run() {
         if (name === "") return
         var rssi = parseInt(n.spairport_signal_noise, 10)   // "-50 dBm / -90 dBm"
         if (!(rssi < 0)) rssi = 0; else signals++
-        if (!(name in best)) { best[name] = rssi; order.push(name) }
-        else if (rssi < 0 && (best[name] === 0 || rssi > best[name])) best[name] = rssi
+        var q = rssi < 0 ? Math.max(0, Math.min(100, 2 * (rssi + 100))) : -1
+        lines.push(q + "\t" + (rssi < 0 ? rssi + " dBm" : "?") + "\t" + name)
       })
     })
   })
-  if (order.length === 0) return hidden ? "redacted" : "none"
-  var lines = [signals ? "sorted" : "unsorted"]
-  order.forEach(function (name) {
-    var r = best[name]
-    var q = (r < 0) ? Math.max(0, Math.min(100, 2 * (r + 100))) : -1
-    lines.push(q + "\t" + (r < 0 ? (r + " dBm") : "?") + "\t" + name)
-  })
+  if (!lines.length) return hidden ? "redacted" : "none"
+  lines.unshift(signals ? "signal" : "unsorted")
   return lines.join("\n")
 }
 JS
@@ -320,21 +314,20 @@ JS
     none)       : > "$2"; return 0 ;;
     error|'')   : > "$2"; printf 'could not read the Wi-Fi scan from system_profiler\n' > "$2.msg"; return 0 ;;
     unsorted)   printf 'no signal strength reported; order is approximate\n' > "$2.msg" ;;
-    sorted)     : ;;
+    signal)     : ;;
   esac
-  printf '%s\n' "$report" | sed 1d \
-    | sort -t "$(printf '\t')" -k1,1nr -k3 \
-    | awk -F "$(printf '\t')" '!seen[$3]++' > "$2"
+  printf '%s\n' "$report" | sed 1d > "$2.tmp" && mv "$2.tmp" "$2"
 }
 
 scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
-  local endt tabc
-  tabc="$(printf '\t')"
+  local endt
   endt=$(( $(date +%s) + SCAN_ROUNDS ))
   : > "$2"
   while [ "$(date +%s)" -lt "$endt" ]; do
     { nmcli dev wifi rescan ifname "$1" >/dev/null 2>&1 \
       || nmcli dev wifi rescan >/dev/null 2>&1; } || true
+    # Keep earlier observations until this scan ends, publishing whole rounds.
+    cp "$2" "$2.tmp" || return 1
     nmcli -t -e yes -f SIGNAL,SSID dev wifi list ifname "$1" 2>/dev/null \
       | awk '{
           i = index($0, ":"); if (i == 0) next
@@ -344,10 +337,8 @@ scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
           gsub(/[\t\r\n]/, " ", ssid)
           if (ssid == "") next
           print sig "\t" sig "%\t" ssid
-        }' \
-      | sort -t "$tabc" -k1,1nr -k3 \
-      | awk -F "$tabc" '!seen[$3]++' > "$2.tmp" 2>/dev/null
-    mv "$2.tmp" "$2" 2>/dev/null
+        }' >> "$2.tmp" || return 1
+    mv "$2.tmp" "$2" || return 1
     sleep 1
   done
   if [ ! -s "$2" ]; then
@@ -356,7 +347,6 @@ scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
 }
 
 scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
-  local tabc; tabc="$(printf '\t')"
   iw dev "$1" scan 2>/dev/null | awk '
     /^BSS / { if (ssid != "") emit(); sig = ""; ssid = "" }
     /signal:/ { sig = $2 }
@@ -369,9 +359,8 @@ scan_linux_iw() {  # $1 iface $2 outfile  (one-shot; often needs root)
       if (r < 0) { q = int(2 * (r + 100)); if (q < 0) q = 0; if (q > 100) q = 100 }
       else { q = -1 }
       print q "\t" (r < 0 ? r " dBm" : "?") "\t" ssid
-    }' \
-    | sort -t "$tabc" -k1,1nr -k3 \
-    | awk -F "$tabc" '!seen[$3]++' > "$2" 2>/dev/null
+    }' > "$2.tmp" || return 1
+  mv "$2.tmp" "$2" || return 1
   if [ ! -s "$2" ]; then
     printf 'no networks via iw (try running as root, or install nmcli)\n' > "$2.msg"
   fi
