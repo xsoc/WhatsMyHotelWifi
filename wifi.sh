@@ -328,6 +328,10 @@ JS
   mv "$2.tmp" "$2"
 }
 
+# Terse nmcli fields escape ':' and '\'; undo that and flatten control
+# characters the same way for every parser that reads them.
+NMCLI_AWK_CLEAN='function nmcli_clean(s) { gsub(/\\:/, ":", s); gsub(/\\\\/, "\\", s); gsub(/[\t\r\n]/, " ", s); return s }'
+
 scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
   umask 077
   local endt
@@ -339,12 +343,11 @@ scan_linux_nmcli() {  # $1 iface $2 outfile  (loops for SCAN_ROUNDS seconds)
     # Keep earlier observations until this scan ends, publishing whole rounds.
     cat "$2" > "$2.tmp" || return 1
     nmcli -t -e yes -f SIGNAL,SSID dev wifi list ifname "$1" 2>/dev/null \
-      | awk '{
+      | awk "$NMCLI_AWK_CLEAN"'{
           i = index($0, ":"); if (i == 0) next
           sig = substr($0, 1, i-1); ssid = substr($0, i+1)
           if (sig !~ /^[0-9]+$/) next
-          gsub(/\\:/, ":", ssid); gsub(/\\\\/, "\\", ssid)
-          gsub(/[\t\r\n]/, " ", ssid)
+          ssid = nmcli_clean(ssid)
           if (ssid == "") next
           print sig "\t" sig "%\t" ssid
         }' >> "$2.tmp"
@@ -408,6 +411,40 @@ run_scanner() {  # $1 iface $2 outfile  -- picks a backend, writes the file
 # ---------------------------------------------------------------------------
 # joining -- returns 0 on success
 # ---------------------------------------------------------------------------
+# nmcli's global argument matching (nmc_arg_is_option) consumes any argument
+# matching --ask or --show-secrets after one or two leading dashes, even after
+# the command words, so such an SSID cannot reach connect positionally; for
+# those names join by BSSID instead (issue #1).
+nmcli_ssid_is_option() {  # $1 ssid
+  local t
+  case "$1" in
+    -*) ;;
+    *) return 1 ;;
+  esac
+  t="${1#-}"
+  case "$t" in
+    -*) t="${t#-}" ;;
+  esac
+  [ -n "$t" ] || return 1
+  case "$t" in
+    a|as|ask) return 0 ;;
+    s|sh|sho|show|show-|show-s|show-se|show-sec|show-secr|show-secre|show-secret|show-secrets) return 0 ;;
+  esac
+  return 1
+}
+
+nmcli_bssids_for_ssid() {  # $1 iface $2 ssid -> prints matching BSSIDs
+  nmcli -t -e yes -f BSSID,SSID dev wifi list ifname "$1" 2>/dev/null \
+    | awk -v want="$2" "$NMCLI_AWK_CLEAN"'
+    {
+      line = nmcli_clean($0)
+      if (length(line) < 19 || substr(line, 18, 1) != ":") next
+      bssid = substr(line, 1, 17)
+      if (bssid !~ /^[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f]){5}$/) next
+      if (substr(line, 19) == want) print bssid
+    }'
+}
+
 join_network() {  # $1 iface $2 ssid $3 pw
   # Test hook (data only, no code): $2 "succeeds" if listed in WIFI_FAKE_GOOD.
   if [ "${WIFI_TEST:-0}" = 1 ]; then
@@ -420,7 +457,22 @@ join_network() {  # $1 iface $2 ssid $3 pw
     [ -z "$out" ]
     return $?
   elif command -v nmcli >/dev/null 2>&1; then
-    nmcli dev wifi connect "$2" password "$3" ifname "$1" >/dev/null 2>&1
+    # End global option parsing before the object word. The SSID is the first
+    # positional after `connect`; a `--` there would be taken as the SSID.
+    if nmcli_ssid_is_option "$2"; then
+      local bssids bssid
+      bssids="$(nmcli_bssids_for_ssid "$1" "$2")"
+      while IFS= read -r bssid; do
+        [ -n "$bssid" ] || continue
+        if nmcli -- dev wifi connect "$bssid" password "$3" ifname "$1" >/dev/null 2>&1; then
+          return 0
+        fi
+      done <<EOF
+$bssids
+EOF
+      return 1
+    fi
+    nmcli -- dev wifi connect "$2" password "$3" ifname "$1" >/dev/null 2>&1
     return $?
   else
     return 1
