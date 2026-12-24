@@ -212,6 +212,136 @@ else
   bad "hostile SSID was not sanitised as expected"
 fi
 
+# --- Linux join: a leading-dash SSID reaches nmcli intact ------------------
+# nmcli parses global options before the object word. Check the guard keeps
+# a leading-dash SSID as one positional argument to the connect subcommand.
+mkdir -p "$work/bin"
+cat > "$work/bin/nmcli" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "$work/nmcli.args"
+EOF
+chmod +x "$work/bin/nmcli"
+cat > "$work/nmcli.want" <<'EOF'
+--
+dev
+wifi
+connect
+-Free-WiFi
+password
+pass word
+ifname
+wlan0
+EOF
+if (
+  WIFI_TEST=0
+  OS=Linux
+  PATH="$work/bin:$PATH"
+  sed -n '/^NMCLI_AWK_CLEAN=/p; /^nmcli_ssid_is_option() {/,/^}/p; /^nmcli_bssids_for_ssid() {/,/^}/p; /^join_network() {/,/^}/p' "$WIFI" > "$work/join.sh"
+  source "$work/join.sh"
+  join_network wlan0 '-Free-WiFi' 'pass word'
+) && cmp -s "$work/nmcli.args" "$work/nmcli.want"; then
+  ok "leading-dash SSID is one nmcli argument after --"
+else
+  bad "nmcli join arguments: $(tr '\n' '|' < "$work/nmcli.args" 2>/dev/null)"
+fi
+
+# Only exact prefixes of nmcli's --ask/--show-secrets global options (with
+# one or two dashes) are swallowed; other dash-leading names stay positional.
+if (
+  source "$work/join.sh"
+  bad_names=0
+  for opt in ask show-secrets; do
+    i=1
+    while [ "$i" -le "${#opt}" ]; do
+      p="${opt:0:i}"
+      nmcli_ssid_is_option "-$p" || bad_names=1
+      nmcli_ssid_is_option "--$p" || bad_names=1
+      i=$((i + 1))
+    done
+  done
+  for s in -Free-WiFi -Free-WiFi2 --help -help help - -- -askx -show-secretsx -Show ---ask; do
+    nmcli_ssid_is_option "$s" && bad_names=1
+  done
+  exit "$bad_names"
+); then
+  ok "nmcli option-like SSID detection"
+else
+  bad "nmcli option-like SSID detection"
+fi
+
+# For those names, join by BSSID from the current nmcli list instead.
+mkdir -p "$work/bin2"
+cat > "$work/bin2/nmcli" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-t" ]; then
+  printf '%s\n' "$@" > "$NMCLI_LIST_ARGS"
+  printf '%s\n' 'AA\:BB\:CC\:DD\:EE\:FF:-a' '11\:22\:33\:44\:55\:66:-Free-WiFi' '22\:33\:44\:55\:66\:77:-a'
+  exit 0
+fi
+printf '%s\n' "$5" >> "$NMCLI_ARGS"
+case "$5" in
+  22:33:44:55:66:77) exit 0 ;;
+  *) exit 1 ;;
+esac
+exit 0
+EOF
+chmod +x "$work/bin2/nmcli"
+cat > "$work/nmcli.bssid.want" <<'EOF'
+AA:BB:CC:DD:EE:FF
+22:33:44:55:66:77
+EOF
+cat > "$work/nmcli.list.want" <<'EOF'
+-t
+-e
+yes
+-f
+BSSID,SSID
+dev
+wifi
+list
+ifname
+wlan0
+EOF
+if (
+  WIFI_TEST=0
+  OS=Linux
+  PATH="$work/bin2:$PATH"
+  NMCLI_ARGS="$work/nmcli.args2"
+  NMCLI_LIST_ARGS="$work/nmcli.list2"
+  export NMCLI_ARGS NMCLI_LIST_ARGS
+  source "$work/join.sh"
+  join_network wlan0 '-a' 'pass word'
+) && cmp -s "$work/nmcli.args2" "$work/nmcli.bssid.want" && cmp -s "$work/nmcli.list2" "$work/nmcli.list.want"; then
+  ok "option-like SSID retries BSSIDs from nmcli list"
+else
+  bad "BSSID fallback failed: attempts=$(tr '\n' '|' < "$work/nmcli.args2" 2>/dev/null) list=$(tr '\n' '|' < "$work/nmcli.list2" 2>/dev/null)"
+fi
+
+# An empty/absent BSSID list must fail cleanly without calling connect.
+mkdir -p "$work/bin3"
+cat > "$work/bin3/nmcli" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-t" ]; then exit 0; fi
+printf '%s\n' "$@" > "$NMCLI_ARGS"
+exit 1
+EOF
+chmod +x "$work/bin3/nmcli"
+if (
+  WIFI_TEST=0
+  OS=Linux
+  PATH="$work/bin3:$PATH"
+  NMCLI_ARGS="$work/nmcli.args3"
+  export NMCLI_ARGS
+  source "$work/join.sh"
+  join_network wlan0 '--show-secrets' 'pass word'
+); then
+  bad "empty BSSID list should fail"
+elif [ -e "$work/nmcli.args3" ]; then
+  bad "empty BSSID list still attempted connect"
+else
+  ok "empty BSSID list fails without connect"
+fi
+
 # --- history rollover -------------------------------------------------------
 day=86400
 now="$(date +%s)"
